@@ -31,22 +31,29 @@ codexcompact = "llmsurgery.sess:codexcompact"
 agycompact = "llmsurgery.sess:agycompact"
 sess-index = "llmsurgery.mirror:sess_index"
 
-[project.entry-points.nbdev]
-llmsurgery = "llmsurgery._modidx:d"
-
 [project.entry-points.pyskills]
 "llmsurgery.skill" = "llmsurgery.skill"
 
+[project.entry-points.fastship]
+llmsurgery = "llmsurgery._modidx:d"
 [tool.setuptools.dynamic]
 version = {attr = "llmsurgery.__version__"}
 
 [tool.setuptools.packages.find]
 include = ["llmsurgery"]
 
-[tool.nbdev]
-to_meta = ["export"]
-allowed_metadata_keys = ['solveit']
-allowed_cell_metadata_keys = ['solveit_ai']
-
 [tool.chkstyle]
-skip_paths = ["_modidx.py", "nbs/_explore.ipynb"]
+skip_paths = ["_modidx.py", "ship/_explore.ipynb"]
+
+[tool.fastship]
+to-meta = ["export"]
+allowed-metadata-keys = ['solveit']
+allowed-cell-metadata-keys = ['solveit_ai']
+math = "dollars"
+title = "llmsurgery"
+site-url = "https://AnswerDotAI.github.io/llmsurgery"
+description = "LLM Surgery"
+open-graph = true
+twitter-card = true
+toc = true
+exclude = ["data"]
