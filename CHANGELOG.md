@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.0.22
+
+### New Features
+
+- Improve session compaction and archive complete conversations ([#49](https://github.com/AnswerDotAI/llmsurgery/pull/49)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.21
 
 ### New Features
