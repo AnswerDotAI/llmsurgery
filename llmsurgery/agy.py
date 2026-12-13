@@ -6,7 +6,7 @@ Find, read, search, and compact Antigravity CLI and desktop conversations stored
 
 Antigravity CLI stores each conversation as a SQLite database under `AGY_HOME/conversations/<id>.db`, alongside a summary index at `AGY_HOME/conversation_summaries.db` and JSONL transcript mirrors under `AGY_HOME/brain/<id>/.system_generated/logs/`. Desktop conversations use the same schema under `AGY_APP_HOME` (`~/.gemini/antigravity`). Passing `agy_home=None` searches both directories. Use `cur_conv` for a running session's id, `conv_file` to locate a database by id or unique prefix, `project_conv` for the newest conversation in a project, `resolve_conv` to accept an id, prefix, or title, and `prompt_hist` to recover earlier user prompts.
 
-The `steps` table stores ordered protobuf records: user inputs (`14`), planner responses (`15`), tool results (`132`), system messages (`101`), and compaction checkpoints (`23`). `load_steps` decodes every step in the database. `active_steps` starts from the latest checkpoint. `steps2chat` converts steps into canonical messages, unwrapping `call_mcp_tool` calls and preserving untruncated `𝍁…𝍁` outputs.
+The `steps` table stores ordered protobuf records: user inputs (`14`), planner responses (`15`), tool results (`132`), system messages (`101`) and compaction checkpoints (`23`). `load_steps` decodes them, unwraps `call_mcp_tool` and reads available offloaded results. `active_steps` starts at the latest checkpoint. `steps2chat` turns decoded steps into conversation entries with agent attribution. `compact_history` renders a continuation from those steps without opening the database.
 
 ## Reading workflow
 
@@ -21,9 +21,9 @@ Docs: https://AnswerDotAI.github.io/llmsurgery/agy.md"""
 # %% auto #0
 __all__ = ['AGY_HOME', 'AGY_APP_HOME', 'STEP_USER', 'STEP_ASST', 'STEP_CHECKPOINT', 'STEP_SYS', 'STEP_TOOL', 'STATUS_DONE',
            'STATUS_CANCELED', 'STATUS_ERROR', 'agy_homes', 'db_mtime_ns', 'cur_conv', 'conv_file', 'project_conv',
-           'resolve_conv', 'load_steps', 'load_conv', 'StepHits', 'step_search', 'show_steps', 'PromptHist',
-           'prompt_hist', 'split_compaction', 'active_steps', 'steps2chat', 'conv2dlg', 'checkpoint_step',
-           'transcript_path', 'prepare_compaction', 'append_compaction', 'compact_session']
+           'resolve_conv', 'load_steps', 'load_conv', 'step_search', 'show_steps', 'prompt_hist', 'split_compaction',
+           'active_steps', 'steps2chat', 'conv2dlg', 'checkpoint_step', 'transcript_path', 'compact_history',
+           'prepare_compaction', 'append_compaction', 'compact_session']
 
 # %% #eb21fccb
 import json, os, re, sqlite3, uuid
@@ -31,11 +31,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 from fastcore.utils import *
-from aidialog.msg_parts import Msg, Text, ToolUse, ToolResult
+from aidialog.msg_parts import Text, ToolUse, ToolResult
 from aihist.hist import chat2dlg
 from fastclaude.session import uniq_path
 from .compact import *
-from .utils import MAXLEN
+from .utils import *
 
 # %% #0ca6d780
 def _pb_varint(n):
@@ -259,12 +259,6 @@ def _uri_path(uri):
     if not uri or not uri.startswith('file://'): return None
     return Path(unquote(urlparse(uri).path))
 
-def _read_full_uri(uri):
-    p = _uri_path(uri)
-    if not p or not p.exists(): return None
-    s = p.read_text(errors='replace').strip()
-    return s if len(s) > 2 and s[0] == '𝍁' and s[-1] == '𝍁' else None
-
 def _tool_result_text(f140, err_bytes, status):
     "Extract clean tool result text, preserving raw MCP `𝍁…𝍁` strings and error details"
     f2 = _pb_decode(_pb_one(f140, 2, b'')) if f140 else []
@@ -272,8 +266,8 @@ def _tool_result_text(f140, err_bytes, status):
         af = _pb_decode(any_b)
         if _pb_str(af, 1).endswith('.McpTool'):
             mf = _pb_decode(_pb_one(af, 2, b''))
+            if (p := _uri_path(_pb_str(mf, 4))) and p.is_file(): return p.read_text(errors='replace')
             if raw := _pb_str(mf, 3): return raw
-            if full_txt := _read_full_uri(_pb_str(mf, 4)): return full_txt
     txt = _re_tool_hdr.sub('', _pb_str(f2, 1)).strip()
     if txt: return txt
     if err_bytes:
@@ -310,8 +304,7 @@ def _parse_step(idx, step_type, status, meta_b, err_b, payload_b):
         call = _parse_call(cb) if cb else AttrDict(id='', name='', arguments={})
         f140 = _pb_decode(_pb_one(pf, 140, b''))
         txt = _tool_result_text(f140, err_b, status)
-        full = len(txt) > 2 and txt[0] == '𝍁' and txt[-1] == '𝍁'
-        return AttrDict(**base, role='tool', call_id=call.id, tool_name=call.name, tool_args=call.arguments, text=txt, full=full)
+        return AttrDict(**base, role='tool', call_id=call.id, tool_name=call.name, tool_args=call.arguments, text=txt)
     if step_type == STEP_SYS:
         f114 = _pb_decode(_pb_one(pf, 114, b''))
         return AttrDict(**base, role='system', text=_pb_str(f114, 1), tag=_pb_str(f114, 3))
@@ -338,77 +331,46 @@ def load_conv(
     return load_steps(path)
 
 # %% #1491f0ff
-def _trunc_sz(s, mx): return truncstr(s, mx, suf=f'…[{humanize(len(s))}]')
-
 def _step_txt(s):
     if s.role == 'assistant':
         calls = [f"{c.name}({json.dumps(c.arguments)})" for c in s.get('tool_calls', ())]
         return '\n'.join(filter(None, [s.text, *calls]))
     return s.get('text', '')
 
-class StepHits(L):
-    "Search hits with one match-centered preview per line, each carrying its step on `.step`"
-    steps = None
-    def _new(self, items, *args, **kw):
-        res = super()._new(items, *args, **kw)
-        res.steps = self.steps
-        return res
-    def __repr__(self): return '\n'.join(f"{h.idx:5} {h.role:10} {h.preview}" for h in self)
-
 def step_search(
     pat, # Regex to find
     steps, # Decoded steps, e.g. from `load_steps`
     maxlen=MAXLEN, # Preview characters around the match
 ):
-    "Search decoded steps: `StepHits` rows, each carrying its step on `.step` and all searched steps on `.steps`"
-    steps, res = L(steps), StepHits()
-    for i, s in enumerate(steps):
-        text = _step_txt(s)
-        if m := re.search(pat, text):
-            h = maxlen // 2
-            a, b = max(0, m.start()-h), min(len(text), m.end()+h)
-            prev = ('…' if a else '') + text[a:b].replace('\n', ' ') + ('…' if b < len(text) else '')
-            if a or b < len(text): prev += f'[{humanize(len(text))}]'
-            res.append(AttrDict(i=i, idx=s.idx, role=s.role, preview=prev, step=s))
-    res.steps = steps
-    return res
+    "Search decoded steps, returning `Hits` with the original steps on `.recs`"
+    return search_records(pat, steps, _step_txt, lambda s:s.role, maxlen)
 
 def show_steps(
-    steps, # Decoded steps, e.g. a slice of `StepHits.steps`
+    steps, # Decoded steps, e.g. a slice of `Hits.recs`
     mx=500, # Text characters per step
 ):
     "Readable view of decoded steps"
-    rows = [f"--- #{s.idx} {s.role} ---\n{_trunc_sz(_step_txt(s), mx)}" for s in steps]
-    return PrettyString('\n'.join(rows))
+    return show_records(((f"#{s.idx} {s.role}", _step_txt(s)) for s in steps), mx)
 
 # %% #460e761f
-class PromptHist(list):
-    "Antigravity prompt-history rows, one line per user message"
-    def __repr__(self):
-        return '\n'.join(f"{h.ts[:16]} {Path(h.project).name:>12} {h.conv[:8]} {_trunc_sz(h.text.replace(chr(10),' '), 100)}" for h in self)
+def _is_prompt(s): return s.step_type==STEP_USER and s.text.strip() not in ('', '/compact')
 
 def prompt_hist(
     project=None, # Only conversations whose workspace is this path
-    since=None, # Only timestamps at or after this ISO string
+    since=None, # Only timestamps at or after this local datetime or ISO string
     pat=None, # Only prompt text matching this regex
     agy_home=None, # Antigravity app data directory, list of directories, or None for CLI and desktop
 ):
     "User prompts retained in Antigravity conversation databases, oldest first"
-    proj_uri = Path(project).expanduser().resolve().as_uri() if project else None
-    rows = []
-    for h in agy_homes(agy_home):
-        cdir = h/'conversations'
-        if not cdir.exists(): continue
-        for path in sorted(cdir.glob('*.db')):
-            ws_uri, parent = _db_info(path)
-            if parent or (proj_uri and ws_uri != proj_uri): continue
-            cwd = str(_uri_path(ws_uri)) if ws_uri else ''
-            for s in load_steps(path):
-                if s.step_type != STEP_USER or s.text.strip() in ('', '/compact'): continue
-                if since and s.created < since: continue
-                if pat and not re.search(pat, s.text): continue
-                rows.append(AttrDict(ts=s.created, conv=path.stem, project=cwd, text=s.text, path=path))
-    return PromptHist(sorted(rows, key=lambda x: x.ts))
+    def rows(matches):
+        for h in agy_homes(agy_home):
+            for path in (h/'conversations').glob('*.db'):
+                uri,parent = _db_info(path)
+                cwd = str(_uri_path(uri)) if uri else ''
+                if parent or not matches(cwd): continue
+                for s in load_steps(path):
+                    if _is_prompt(s): yield s.created, cwd, path.stem, s.text, path
+    return prompt_history(rows, project, since, pat)
 
 # %% #5fc6ef9f
 _history_tag = 'llmsurgery_compact_history'
@@ -459,47 +421,55 @@ def active_steps(
     return L(steps[max(0, _checkpoint_idx(steps)):])
 
 # %% #f9966589
-_skip_sys_tags = frozenset(('hook_json_PreInvocation', 'hook_json_SessionStart', 'fork_notice'))
+def _agent_message(s, timers):
+    if s.tag.startswith('hook_json_') or s.tag=='fork_notice': return
+    m = re.fullmatch(r'\[Message\]\s+timestamp=\S+\s+sender=(\S+)\s+priority=\S+\s+content=(.*)', s.text, re.S)
+    if m: sender,body = m.groups()
+    elif s.tag in ('agent_message', 'task_notification', 'plan_mode_handoff'): sender,body = 'Agent',s.text
+    else: return
+    if sender=='system' or not body.strip(): return
+    if s.tag=='task_notification' and (task := re.search(r'/task-(\d+)$', sender)):
+        if timers.get(int(task[1]))==body: body = f'Timer #{task[1]} fired.'
+    return sender,body.strip()
 
-def _is_agent_sys(s):
-    if s.tag in _skip_sys_tags: return False
-    if 'sender=system ' in s.text: return False
-    return s.tag in ('agent_message', 'task_notification', 'plan_mode_handoff') or s.text.startswith('[Message] ')
+def _board_posts(text):
+    try: return [(f"#{m['seq']} {m['agent']}", m['text']) for m in json.loads(text)['messages']]
+    except (ValueError, KeyError, TypeError): return []
+
+# %% #abb46cc3
+def _steps2chat(steps, start):
+    msgs,timers = [],{}
+    boards = {s.call_id:posts for s in steps[start:] if s.step_type==STEP_TOOL and s.tool_name=='read_board'
+        and (posts:=_board_posts(s.text))}
+    for i,s in enumerate(steps):
+        if s.step_type==STEP_TOOL and s.tool_name=='schedule': timers[s.idx] = s.tool_args.get('Prompt')
+        if i < start: continue
+        meta = dict(created=s.created, uid=s.step_id)
+        if _is_prompt(s): msgs.append(Entry('user', [Text(s.text)], **meta))
+        elif s.step_type==STEP_ASST:
+            parts = [Text(s.text)] if s.text else []
+            parts.extend(ToolUse(c.id, c.name, c.arguments) for c in s.tool_calls if c.id not in boards)
+            if parts or s.tool_calls: msgs.append(Entry('assistant', parts, phase='commentary' if s.tool_calls else None, **meta))
+        elif s.step_type==STEP_TOOL:
+            if s.call_id in boards: msgs.extend(Entry.report(a, t, **meta) for a,t in boards[s.call_id])
+            else:
+                result = ToolResult(id=s.call_id, name=s.tool_name, arguments=s.tool_args, text=s.text)
+                msgs.append(Entry('tool', [result], **meta))
+        elif s.step_type==STEP_SYS and (report := _agent_message(s, timers)):
+            author,body = report
+            if not start and not msgs and s.tag=='agent_message':
+                msgs.append(Entry('user', [Text(body)], phase='context', author=author, **meta))
+            else: msgs.append(Entry.report(author, body, **meta))
+    return entries(msgs)
 
 def steps2chat(
     steps, # Decoded steps from `load_steps`
-    agent_results=False, # Include subagent messages, task notifications, and plan handoffs as user turns?
-    start=0, # First step position to render; earlier steps can identify fired timers
+    since_compact=False, # Only the conversation since the last checkpoint?
 ):
-    "Convert Antigravity steps into canonical `Msg` objects"
-    msgs, timers = [], {}
-    def add(m, s):
-        m.meta = dict(created=s.created, uid=s.step_id)
-        msgs.append(m)
-    for i,s in enumerate(steps):
-        if s.step_type == STEP_TOOL and s.tool_name == 'schedule': timers[s.idx] = s.tool_args.get('Prompt')
-        if i < start: continue
-        if s.step_type == STEP_USER:
-            if s.text.strip() in ('', '/compact'): continue
-            add(Msg('user', [Text(s.text)]), s)
-        elif s.step_type == STEP_ASST:
-            parts = ([Text(s.text)] if s.text else []) + [ToolUse(c.id, c.name, c.arguments) for c in s.tool_calls]
-            if parts: add(Msg('assistant', parts), s)
-        elif s.step_type == STEP_TOOL:
-            add(Msg('tool', [ToolResult(id=s.call_id, name=s.tool_name, arguments=s.tool_args, text=s.text, full=s.full)]), s)
-        elif s.step_type == STEP_SYS and _is_agent_sys(s):
-            if agent_results:
-                txt = s.text
-                if s.tag == 'task_notification':
-                    head, _, body = txt.partition(' content=')
-                    task = re.search(r' sender=\S+/task-(\d+) priority=', head)
-                    if task and timers.get(int(task[1])) == body: txt = f'{head} content=Timer #{task[1]} fired.'
-                add(Msg('user', [Text(txt)]), s)
-            elif not msgs:
-                body = s.text.split(' content=', 1)[1].strip() if s.text.startswith('[Message] ') and ' content=' in s.text else s.text
-                if body: add(Msg('user', [Text(body)]), s)
-    return msgs
+    "Conversation entries with agent reports and the original step IDs and timestamps"
+    return _steps2chat(steps, _checkpoint_idx(steps)+1 if since_compact else 0)
 
+# %% #db9bf31a
 def conv2dlg(
     ref=None, # Conversation id, prefix, or title; current or project's newest if None
     cwd='.', # Project directory
@@ -514,8 +484,7 @@ def conv2dlg(
         cid, path = resolve_conv(ref, cwd, agy_home)
         steps = load_steps(path)
         name = name or cid
-    if since_compact: steps = active_steps(steps)
-    return chat2dlg(steps2chat(steps), name or 'conversation', mx=mx)
+    return chat2dlg(steps2chat(steps, since_compact), name or 'conversation', mx=mx)
 
 # %% #74bdff8d
 def _compact_step(idx, step_type, field, body, traj_id, conv_id, gen_count, ts=None):
@@ -558,17 +527,21 @@ def _append_block(parts, block, limit=_history_bytes):
         if parts and len((parts[-1]+p).encode()) <= limit: parts[-1] += p
         else: parts.append(p)
 
-def _append_turns(turns, msgs, policy, enc):
-    block = []
-    for role,prompt,text in compact_messages(msgs, enc=enc, last_n=5, **policy):
-        if not text: continue
-        if role != 'tool' and block:
-            _append_block(turns[-1], block)
-            block = []
+def _compact_turns(steps, policy, enc):
+    turns,start = _prior_turns(steps)
+    prior = _turn_text(turns)
+    msgs = _steps2chat(steps, start)
+    for prompt,blocks in compact_turns(msgs, enc=enc, **policy):
         if prompt or not turns: turns.append([])
-        block.append(text)
-    if block: _append_block(turns[-1], block)
+        for block in blocks: _append_block(turns[-1], block)
+    return turns,prior,msgs
 
+def compact_history(steps, policy=compact_policy, enc=None):
+    "Render decoded steps for continuation, keeping the previous checkpoint and any saved turns"
+    turns,_,_ = _compact_turns(steps, policy, enc)
+    return _turn_text(turns)
+
+# %% #a8ae063e
 def _history_step(idx, text, tag, traj_id, conv_id, gen_count):
     body = _pb_f_bytes(1, _history_label + text) + _pb_f_bytes(3, tag)
     return _compact_step(idx, STEP_SYS, 114, body, traj_id, conv_id, gen_count)
@@ -587,11 +560,8 @@ def prepare_compaction(
         row = con.execute('SELECT trajectory_id FROM trajectory_meta LIMIT 1').fetchone()
         gen_count = con.execute('SELECT count(*) FROM gen_metadata').fetchone()[0]
     traj_id = row[0] if row else cid
-    turns, start = _prior_turns(steps)
-    prior = _turn_text(turns)
-    msgs = steps2chat(steps, agent_results=True, start=start)
+    turns,prior,msgs = _compact_turns(steps, policy, enc)
     if not msgs and not prior: raise ValueError(f'No steps to compact in {cid}')
-    _append_turns(turns, msgs, policy, enc)
     chat = _turn_text(turns)
     new_chat = chat[len(prior):].removeprefix('\n\n***\n\n').removeprefix('\n')
     full = join_compacts(prior, compact_chat(msgs, enc=enc, **{k:10**9 for k in policy}))
@@ -607,6 +577,7 @@ def prepare_compaction(
     return AttrDict(cid=cid, path=path, step=step, history=history, prior=prior, new_chat=new_chat, chat=chat, full=full,
         content=content, pre_toks=len_toks(full, enc), post_toks=len_toks(content, enc))
 
+# %% #9a1874ec
 def append_compaction(
     compaction, # Result of `prepare_compaction`
 ):
@@ -624,6 +595,7 @@ def append_compaction(
                 (steps[-1].idx + 1, now, compaction.cid))
     return compaction.path
 
+# %% #e3408e28
 def compact_session(
     ref=None, # Conversation id, prefix, or title; current or project's newest if None
     cwd='.', # Project directory

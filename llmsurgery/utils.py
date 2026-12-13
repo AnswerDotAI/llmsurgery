@@ -1,5 +1,65 @@
-"Plumbing shared by the session modules; not generated from a notebook"
+"Search native conversation records and display prompt history from each host."
 
-__all__ = ['MAXLEN']
+from datetime import datetime
+from fastcore.utils import *
+
+__all__ = ['MAXLEN', 'Hits', 'search_records', 'show_records', 'PromptHist', 'prompt_history']
 
 MAXLEN = 180 # Most characters shown per displayed line
+
+def _trunc_sz(s, mx): return truncstr(s, mx, suf=f'…[{humanize(len(s))}]')
+
+def _preview(t, m, maxlen):
+    h = maxlen//2
+    s,e = max(0,m.start()-h),min(len(t),m.end()+h)
+    res = ('…' if s else '')+t[s:e].replace('\n',' ')+('…' if e<len(t) else '')
+    return res+f'[{humanize(len(t))}]' if s or e<len(t) else res
+
+class Hits(L):
+    "Matches in `.recs`. Each hit has its native record on `.rec` and its position in `.recs` on `.i`."
+    recs = None
+    def _new(self, items, *args, **kw):
+        res = super()._new(items, *args, **kw)
+        res.recs = self.recs
+        return res
+    def __repr__(self): return '\n'.join(f"{h.i:5} {h.role:10} {h.ts[:16]} {h.preview}" for h in self)
+
+def search_records(pat, recs, text, role, maxlen=MAXLEN):
+    "Search native records with `text(rec)` and `role(rec)`, showing one preview per matching record."
+    hits = Hits()
+    hits.recs = L(recs)
+    for i,r in enumerate(hits.recs):
+        if m := re.search(pat, t:=text(r)):
+            ts = r.get('timestamp') or r.get('created') or ''
+            hits.append(AttrDict(i=i, role=role(r), ts=ts, preview=_preview(t,m,maxlen), rec=r))
+    return hits
+
+def show_records(rows, mx):
+    "Display `(label, text)` pairs, limiting the text of each record to `mx` characters."
+    return PrettyString('\n'.join(f'--- {label} ---\n{_trunc_sz(text,mx)}' for label,text in rows))
+
+class PromptHist(list):
+    "Prompts in local time, oldest first. Rows contain `ts`, `project`, `sid`, `text` and the source `path`."
+    def __repr__(self):
+        def line(r):
+            ts = r.ts.strftime('%Y-%m-%d %H:%M') if r.ts else ' '*16
+            return f"{ts} {Path(r.project).name:>12} {r.sid[:8]} {_trunc_sz(r.text.replace(chr(10),' '), 100)}"
+        return '\n'.join(map(line, self))
+
+def _local(ts):
+    if isinstance(ts, str) and ts: ts = datetime.fromisoformat(ts)
+    if not ts: return None
+    return ts.astimezone().replace(tzinfo=None) if ts.tzinfo else ts
+
+def prompt_history(rows, project, since, pat):
+    "Pass a project predicate to `rows` so a host can skip unrelated transcripts before decoding their prompts."
+    if project: project = Path(project).expanduser().resolve()
+    since = _local(since)
+    res = PromptHist()
+    for ts,cwd,sid,text,path in rows(lambda cwd: not project or (cwd and project==Path(cwd).resolve())):
+        if pat and not re.search(pat, text): continue
+        ts = _local(ts)
+        if since and (not ts or ts<since): continue
+        res.append(AttrDict(ts=ts, project=cwd, sid=sid, text=text, path=path))
+    res.sort(key=lambda r:r.ts or datetime.min)
+    return res
