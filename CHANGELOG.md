@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.0.23
+
+### New Features
+
+- Support zstd Codex rollouts, resolve mirror `history_base` links, preserve `multi_agent_version` on compaction, and handle agent context items ([#50](https://github.com/AnswerDotAI/llmsurgery/issues/50))
+
+
 ## 0.0.22
 
 ### New Features
@@ -14,11 +21,11 @@
 ### New Features
 
 - Preserve SKILL.md reads verbatim, emit historical system messages on Antigravity compaction, and migrate to fastship ([#48](https://github.com/AnswerDotAI/llmsurgery/pull/48)), thanks to [@jph00](https://github.com/jph00)
-- Skip child convs in agy project_conv/prompt_hist, ignore empty WAL files, open closed DBs immutable, and allow db paths in conv_file ([#47](https://github.com/AnswerDotAI/llmsurgery/issues/47))
+- Skip child convs in agy `project_conv`/`prompt_hist`, ignore empty WAL files, open closed DBs immutable, and allow db paths in `conv_file` ([#47](https://github.com/AnswerDotAI/llmsurgery/issues/47))
 
 ### Bug Fixes
 
-- Resolve dialog path in set_dlg so registration survives cwd changes ([#15](https://github.com/AnswerDotAI/llmsurgery/pull/15)), thanks to [@RensDimmendaal](https://github.com/RensDimmendaal)
+- Resolve dialog path in `set_dlg` so registration survives cwd changes ([#15](https://github.com/AnswerDotAI/llmsurgery/pull/15)), thanks to [@RensDimmendaal](https://github.com/RensDimmendaal)
 
 
 ## 0.0.20
