@@ -2,7 +2,7 @@
 
 `index` mirrors each Claude Code, Codex and Antigravity transcript to a dialog notebook in `$XDG_STATE_HOME/llmsurgery/mirror`. Search the prompts and replies with `nbrg`. Read a matching cell with `view_msg`.
 
-The notebook keeps two views of the conversation. Its cells show the local prompts and replies, including tool results. Its `metadata.llmsurgery` contains the host, source path, time span and records. The records include Claude's parent links, Codex's inherited history and Antigravity's decoded steps with available offloaded results.
+Each notebook shows local prompts and replies, including tool results. Its `metadata.llmsurgery` contains the host, source path, time span and local records. These include Claude's parent links, Codex's `history_base` and Antigravity's decoded steps with available offloaded results. `load_archive` follows Codex links within the mirror. Keep the parent notebooks to retain the full conversation.
 
 `index` keeps the notebook if the source disappears. Use `load_archive` to recover the records without the source, for example to compact the conversation with a different budget. Editing the cells does not change the archived records. Reindexing from the source replaces the notebook.
 
@@ -19,6 +19,7 @@ from fastcore.utils import *
 from fastcore.script import call_parse
 from fastcore.xdg import xdg_state_home
 from aidialog.ipynb import read_ipynb, write_ipynb
+from fastclaude.session import uniq_path
 from . import ant, oai, agy
 from .sess import load_records, records_dlg
 
@@ -36,7 +37,7 @@ def transcripts(
     agys = L(('agy', h.parent, p) for h in agy.agy_homes(agy_home)
         if (cdir := h/'conversations').exists() for p in sorted(cdir.glob('*.db')))
     return (L(('ant', astore, p) for p in sorted(astore.glob('*/*.jsonl')))
-        + L(('oai', ostore, p) for p in sorted(ostore.glob('*/*/*/*.jsonl'))) + agys)
+        + L(('oai', ostore, p) for p in sorted(oai.rollout_paths(ostore))) + agys)
 
 # %% #4340d65d
 def mirror_path(
@@ -46,9 +47,9 @@ def mirror_path(
     root=None, # Mirror root; `MIRROR` if None
 ):
     "Where the transcript at `path` mirrors to"
-    return Path(root or MIRROR)/host/Path(path).relative_to(store).with_suffix('.ipynb')
-
-def _local(host, records): return oai.local_records(records) if host=='oai' else records
+    rel = Path(path).relative_to(store)
+    if rel.suffix=='.zst': rel = rel.with_suffix('')
+    return Path(root or MIRROR)/host/rel.with_suffix('.ipynb')
 
 def mirror_sess(
     host, # `'ant'`, `'oai'`, or `'agy'`
@@ -60,8 +61,8 @@ def mirror_sess(
     dest = mirror_path(host, store, path, root)
     dest.parent.mkdir(parents=True, exist_ok=True)
     mtime = agy.db_mtime_ns(path)
-    records = load_records(host, path, codex_home=Path(store).parent)
-    dlg = records_dlg(host, _local(host, records), path)
+    records = load_records(host, path)
+    dlg = records_dlg(host, records, path, name=dest.stem)
     dlg.meta['llmsurgery']['records'] = records
     write_ipynb(dlg, dest)
     os.utime(dest, ns=(Path(path).stat().st_atime_ns, mtime))
@@ -105,10 +106,18 @@ def load_archive(
     local=False, # Omit inherited Codex records, as in the searchable cells
 ):
     "The archived `(host, records)` for `records_entries`, `records_dlg` or `compact_history`"
-    meta = read_ipynb(path).meta['llmsurgery']
+    dlg = read_ipynb(path)
+    meta = dlg.meta['llmsurgery']
     if 'records' not in meta: raise ValueError(f'No archived records in {path}. Reindex from the original transcript.')
     host,records = meta['host'],L(meta['records'])
-    return host, _local(host, records) if local else records
+    if host=='oai' and not local and (base:=nested_idx(records, 0, 'payload', 'history_base')):
+        store = next(p for p in Path(dlg.path_).parents if p.name=='oai')
+        tid = base['thread_id']
+        parent = uniq_path(store.rglob(f'*{tid}.ipynb'), tid)
+        if not parent: raise FileNotFoundError(f'No mirror for history base {tid}')
+        _,prior = load_archive(parent)
+        records = prior[:base['end_ordinal_exclusive']] + records
+    return host,records
 
 # %% #bd04ed2e
 def archive_turns(path):
