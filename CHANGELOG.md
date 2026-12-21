@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.0.24
+
+### New Features
+
+- Pass policy dicts to compact APIs, make Codex compaction incremental, share raw-cell dialog helpers, and move mtime check to `mirror_sess` ([#51](https://github.com/AnswerDotAI/llmsurgery/issues/51))
+
+
 ## 0.0.23
 
 ### New Features
