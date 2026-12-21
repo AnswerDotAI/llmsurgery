@@ -48,6 +48,7 @@ from aihist.hist import dlg2chat, chat2dlg
 from aidialog.dialog import *
 from .compact import *
 from .utils import *
+from .utils import _map_strings, _trunc_deep
 from fastclaude.session import uniq_path
 
 # %% #fd091c3b
@@ -259,12 +260,7 @@ def reid_items(
         for field in ('id','call_id'):
             old = o.get(field)
             if old and old not in ids: ids[old] = _reid(old.partition('_')[0], f'{key}:{i}:{field}')
-    def _remap(o):
-        if isinstance(o, str): return ids.get(o,o)
-        if isinstance(o, dict): return {k:_remap(v) for k,v in o.items()}
-        if is_listy(o): return [_remap(v) for v in o]
-        return o
-    return L(_remap(o) for o in items)
+    return L(_map_strings(o, lambda s:ids.get(s,s)) for o in items)
 
 # %% #f4fffe3a
 def codex_client(codex_home=None):
@@ -307,14 +303,19 @@ def custom_turn(prompt, name, arguments, output, answer):
     return [codex_msg('user',prompt),call,codex_custom_output(call['call_id'],output),codex_msg('assistant',answer)]
 
 # %% #0f4efcb6
-def _item_txts(o, skip=()):
+_item_metadata = {'type','id','call_id','timestamp','encrypted_content','role','status','internal_chat_message_metadata_passthrough'}
+
+def _item_txts(o):
     if isinstance(o, str): yield o
-    elif isinstance(o, dict): yield from (t for k,v in o.items() if k not in skip for t in _item_txts(v,skip))
-    elif is_listy(o): yield from (t for x in o for t in _item_txts(x,skip))
+    elif isinstance(o, dict):
+        for k,v in o.items():
+            if k not in _item_metadata: yield from _item_txts(v)
+    elif is_listy(o):
+        for x in o: yield from _item_txts(x)
 
 def item_txt(item):
     "Every readable string in a Responses item, joined"
-    return '\n'.join(_item_txts(obj2dict(item), skip=('type','id','call_id','timestamp','encrypted_content','role','status','internal_chat_message_metadata_passthrough')))
+    return '\n'.join(_item_txts(obj2dict(item)))
 
 
 # %% #0179fea4
@@ -353,19 +354,13 @@ def strip_reasoning(items):
     "Drop Responses API reasoning items"
     return L(items).filter(lambda o:o.get('type')!='reasoning')
 
-def _trunc_deep(o,mx):
-    if isinstance(o,str): return o if len(o)<=mx else o[:mx]+f'…[+{len(o)-mx} chars]'
-    if isinstance(o,dict): return {k:_trunc_deep(v,mx) for k,v in o.items()}
-    if is_listy(o): return [_trunc_deep(x,mx) for x in o]
-    return o
-
 def trunc_tools(
     items, # Responses items
     mx=2000, # Maximum characters per string in tool arguments and results
 ):
     "Copies of `items` with tool arguments and outputs truncated"
     items = [obj2dict(o) for o in items]
-    for i,o in enumerate(items):
+    for o in items:
         if o['type']=='function_call':
             try: args = json.loads(o.get('arguments') or '{}')
             except json.JSONDecodeError: continue
@@ -476,21 +471,30 @@ def _msg_parts(content, user=False):
 # %% #2746cf3e
 def _prompt_parts(o, prev):
     if o['type']=='message' and o['role']=='user': return _msg_parts(o['content'], user=True)
-    if not _agent_context(o) or o.get('name')!='goal_objective': return []
+    if o.get('name')!='goal_objective' or not _agent_context(o): return []
     text = _output_text(o['output'])
     if prev and prev.get('role')=='user' and any(_user_text(p.get('text',''))==text for p in prev['content']): return []
     return [Text(text)]
 
 # %% #09444ee1
+def _call_parts(o):
+    if o['type']=='function_call': return o['name'],json.loads(o.get('arguments') or '{}')
+    src = o['input']
+    if call := parse_exec(src): return call.name,call.arguments
+    return 'exec',dict(input=src)
+
 def items2chat(
     items, # Responses API items
     editable=False, # Keep injected turns and tool envelopes for items2dlg, which saves other context in raw cells
 ):
     "Canonical messages for reading and compaction, with plaintext agent reports attributed to their authors"
+    return _items2chat(map(obj2dict, items), editable)
+
+def _items2chat(items, editable):
     msgs,calls,skip = [],{},set()
     def add(role, *parts): msgs.append(Entry(role, list(parts), author=o.get('author'), phase=o.get('phase'), **meta))
     prev = None
-    for o in map(obj2dict,items):
+    for o in items:
         typ = o['type']
         meta = dict(created=o.get('timestamp'), uid=o.get('id'))
         if not editable:
@@ -503,11 +507,7 @@ def items2chat(
             if editable or o['role']=='assistant': add(o['role'], *_msg_parts(o['content']))
         elif typ in ('function_call','custom_tool_call'):
             cid = o['call_id']
-            if typ=='custom_tool_call':
-                src = o['input']
-                p = parse_exec(src)
-                name,args = (p.name,p.arguments) if p else ('exec',dict(input=src))
-            else: name,args = o['name'],json.loads(o.get('arguments') or '{}')
+            name,args = _call_parts(o)
             if not editable and _skip_call(o, args):
                 skip.add(cid)
                 continue
@@ -535,7 +535,7 @@ def items2dlg(
 ):
     "Editable dialog for `items`, preserving developer and compaction items as tagged raws"
     items = L(obj2dict(o) for o in items)
-    dlg = chat2dlg(items2chat(items, editable=True),name,mx=mx)
+    dlg = chat2dlg(_items2chat(items, editable=True),name,mx=mx)
     prompts = [m for m in dlg.messages if m.msg_type==sprompt]
     raws,t = {},-1
     for o in items:

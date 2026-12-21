@@ -97,10 +97,8 @@ def trunctoks_mid(s, max_toks, enc=None, mark=' … '):
     toks = enc_toks(s, enc)
     if len(toks) <= max_toks: return s
     mtoks = enc_toks(mark, enc)[:max_toks]
-    n = max_toks - len(mtoks)
-    a, b = (n + 1) // 2, n // 2
-    tail = toks[-b:] if b else []
-    return enc.decode(toks[:a] + mtoks + tail)
+    keep = max_toks - len(mtoks)
+    return enc.decode(toks[:(keep+1)//2] + mtoks + toks[len(toks)-keep//2:])
 
 # %% #f55fe38a
 def compact_text(s, mark, max_toks, enc=None):
@@ -110,9 +108,9 @@ def compact_text(s, mark, max_toks, enc=None):
 # %% #e3f22ddb
 _re_warnnote = re.compile(r'<(warn|note)>.*?</\1>', re.DOTALL)
 
-def _result_line(s):
-    text = ' ¶ '.join(line.strip() for line in s.splitlines() if line.strip())
-    return f'> {text}' if text else '>'
+def _one_line(s): return ' ¶ '.join(filter(None, map(str.strip, s.splitlines())))
+
+def _result_line(s): return f'> {_one_line(s)}'.rstrip()
 
 def compact_result(s, max_toks, enc=None, full=False):
     "Render a result, truncating each unmarked span to `max_toks` unless the whole result is full."
@@ -153,8 +151,7 @@ _re_cat_skill = re.compile(r"""cat\s+(['"]?)([\w./~-]+/SKILL\.md)\1""")
 def bash_call(command, max_toks, enc=None):
     "Render a Bash command within its budget, keeping a direct skill read identifiable"
     if m:=_re_cat_skill.fullmatch(command.strip()): return f'! cat {m[2]!r}'
-    text = '! ' + ' ¶ '.join(line.strip() for line in command.splitlines() if line.strip())
-    return trunctoks_mid(text, max_toks, enc)
+    return trunctoks_mid('! ' + _one_line(command), max_toks, enc)
 
 # %% #a76c5354
 def generic_call(name, args, max_toks, enc=None):
@@ -209,23 +206,22 @@ def join_compacts(*parts):
     return '\n\n***\n\n'.join(part for part in parts if part)
 
 # %% #44c88dee
+def _skill_path(name, args):
+    if not isinstance(args, dict): return
+    if name=='read_file' and not any(args.get(k) for k in ('StartLine', 'EndLine', 'ByteOffset')): return args.get('Path')
+    if name=='Read' and not any(args.get(k) for k in ('offset', 'limit')): return args.get('file_path')
+
 def _latest_skill_reads(msgs):
-    "Map the latest full `.../SKILL.md` read tool-call id to its path so each skill file stays verbatim once."
-    calls = {p.id: (p.name, p.arguments) for m in msgs if m.role=='assistant' for p in m.content if isinstance(p, ToolUse)}
+    "Map the latest full skill read tool-call id to its path."
+    calls = {p.id:p for m in msgs if m.role=='assistant' for p in m.content if isinstance(p, ToolUse)}
+    results = (p for m in msgs if m.role=='tool' for p in m.content if isinstance(p, ToolResult))
     keep = {}
-    for m in msgs:
-        if m.role != 'tool': continue
-        for p in m.content:
-            if not isinstance(p, ToolResult) or not p.id: continue
-            txt = p.text or ''
-            if not txt.strip() or txt.startswith(('Canceled', 'Encountered error')): continue
-            nm, args = calls.get(p.id, (p.name, getattr(p, 'arguments', None)))
-            if not isinstance(args, dict): continue
-            if nm == 'read_file' and not any(args.get(k) for k in ('StartLine', 'EndLine', 'ByteOffset')): sp = args.get('Path')
-            elif nm == 'Read' and not any(args.get(k) for k in ('offset', 'limit')): sp = args.get('file_path')
-            else: continue
-            if isinstance(sp, str) and sp.endswith('/SKILL.md'): keep[sp] = p.id
-    return {pid: sp for sp, pid in keep.items()}
+    for p in results:
+        if not p.id or not (p.text or '').strip() or p.text.startswith(('Canceled', 'Encountered error')): continue
+        call = calls.get(p.id, p)
+        path = _skill_path(call.name, getattr(call, 'arguments', None))
+        if isinstance(path, str) and path.endswith('/SKILL.md'): keep[path] = p.id
+    return {pid:sp for sp,pid in keep.items()}
 
 def compact_turns(msgs, user_toks, asst_toks, call_toks, result_toks, final_toks, enc=None):
     "Yield (starts with a human request, blocks of lines) per turn, grouping tool results with the call"

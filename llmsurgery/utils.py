@@ -7,6 +7,15 @@ __all__ = ['MAXLEN', 'Hits', 'search_records', 'show_records', 'PromptHist', 'pr
 
 MAXLEN = 180 # Most characters shown per displayed line
 
+def _map_strings(o, f):
+    if isinstance(o, str): return f(o)
+    if isinstance(o, dict): return {k:_map_strings(v,f) for k,v in o.items()}
+    if is_listy(o): return [_map_strings(v,f) for v in o]
+    return o
+
+def _trunc_deep(o, mx):
+    return _map_strings(o, lambda s: s if len(s)<=mx else s[:mx]+f'…[+{len(s)-mx} chars]')
+
 def _trunc_sz(s, mx): return truncstr(s, mx, suf=f'…[{humanize(len(s))}]')
 
 def _preview(t, m, maxlen):

@@ -45,6 +45,7 @@ from aihist.hist import dlg2chat, chat2dlg
 from aidialog.dialog import *
 from .compact import *
 from .utils import *
+from .utils import _trunc_deep
 from fastclaude.session import *
 from fastclaude.core import astream
 
@@ -120,11 +121,9 @@ def strip_think(
     return L(recs).filter(lambda r:not is_think_rec(r))
 
 # %% #a56fc348
-def _trunc_deep(o, mx):
-    if isinstance(o, str): return o if len(o)<=mx else o[:mx]+f'…[+{len(o)-mx} chars]'
-    if isinstance(o, dict): return {k:_trunc_deep(v, mx) for k,v in o.items()}
-    if is_listy(o): return [_trunc_deep(x, mx) for x in o]
-    return o
+def _blocks(r):
+    c = r.get('message', {}).get('content', '')
+    return () if isinstance(c, str) else c
 
 def trunc_tools(
     recs, # Session records
@@ -133,9 +132,7 @@ def trunc_tools(
     "Copies of `recs` with strings in tool_use inputs and tool_result content truncated to `mx` characters"
     recs = [obj2dict(r) for r in recs]
     for r in recs:
-        c = r.get('message', {}).get('content', '')
-        if isinstance(c, str): continue
-        for b in c:
+        for b in _blocks(r):
             if b.get('type')=='tool_use': b['input'] = _trunc_deep(b.get('input', {}), mx)
             elif b.get('type')=='tool_result' and 'content' in b: b['content'] = _trunc_deep(b['content'], mx)
     return L(recs)
@@ -147,22 +144,20 @@ def reid_recs(
     ts=None, # If given, set every record's timestamp to this
 ):
     "Deterministically re-derive record uuids, tool_use ids, and API metadata, so one capture gives one file"
+    def token(seed): return stable_uuid(seed).replace('-', '')[:24]
     recs,ids = [obj2dict(r) for r in recs],{}
     for i,r in enumerate(recs):
-        c = r.get('message', {}).get('content', '')
-        if not isinstance(c, str):
-            for j,b in enumerate(c):
-                if b.get('type')=='tool_use':
-                    nid = 'toolu_'+stable_uuid(f'{key}:{i}:{j}').replace('-', '')[:24]
-                    ids[b['id']],b['id'] = nid,nid
-                elif b.get('type')=='tool_result' and b.get('tool_use_id') in ids: b['tool_use_id'] = ids[b['tool_use_id']]
+        for j,b in enumerate(_blocks(r)):
+            if b.get('type')=='tool_use':
+                ids[b['id']] = b['id'] = 'toolu_'+token(f'{key}:{i}:{j}')
+            elif b.get('type')=='tool_result' and b.get('tool_use_id') in ids: b['tool_use_id'] = ids[b['tool_use_id']]
         uid = stable_uuid(f'{key}:{i}')
         if 'uuid' in r: ids[r['uuid']] = uid
         r['uuid'] = uid
         if ts: r['timestamp'] = ts
         if r.get('type')=='assistant':
-            r['requestId'] = 'req_'+stable_uuid(f'{uid}:req').replace('-', '')[:24]
-            r['message']['id'] = 'msg_'+stable_uuid(f'{uid}:msg').replace('-', '')[:24]
+            r['requestId'] = 'req_'+token(f'{uid}:req')
+            r['message']['id'] = 'msg_'+token(f'{uid}:msg')
     for r in recs:
         for k,v in r.items():
             if isinstance(v, str) and v in ids: r[k] = ids[v]
@@ -273,6 +268,25 @@ def _norm_user(content):
         else: raise ValueError(f"unsupported user block: {b['type']}")
     return mk_msg(items)
 
+def _assistant_parts(content, names):
+    parts = []
+    for b in content:
+        typ = b['type']
+        if typ=='text': parts.append(Text(b['text']))
+        elif typ=='thinking': parts.append(Thinking(b.get('thinking','')))
+        elif typ=='tool_use':
+            names[b['id']] = b['name']
+            parts.append(ToolUse(id=b['id'], name=b['name'], arguments=b.get('input', {})))
+        elif typ!='fallback': raise ValueError(f"unsupported assistant block: {typ}")
+    return parts
+
+def _tool_result(b, names, editable):
+    cid,text = b['tool_use_id'],_tr_txt(b)
+    if not editable:
+        if b.get('is_error'): text = f'Encountered error: {text}'
+        elif text.startswith('Async agent launched successfully.'): text = 'Agent launched'
+    return ToolResult(id=cid, name=names.get(cid), text=text)
+
 def recs2chat(
     recs, # Session records, e.g. from `load_sess`
     editable=False, # Preserve user records as written, including injected turns, for sess2dlg
@@ -288,28 +302,11 @@ def recs2chat(
         meta = dict(created=r.get('timestamp'), uid=r.get('uuid'))
         if isinstance(c, str): c = [dict(type='text', text=c)]
         if r['type']=='assistant':
-            parts = []
-            for b in c:
-                if b['type']=='text': parts.append(Text(b['text']))
-                elif b['type']=='thinking': parts.append(Thinking(b.get('thinking','')))
-                elif b['type']=='tool_use':
-                    names[b['id']] = b['name']
-                    parts.append(ToolUse(id=b['id'], name=b['name'], arguments=b.get('input', {})))
-                elif b['type']=='fallback': continue  # mid-response model-switch bookkeeping, no content
-                else: raise ValueError(f"unsupported assistant block: {b['type']}")
+            parts = _assistant_parts(c, names)
             if parts: msgs.append(Entry('assistant', parts, **meta))
             continue
-        results,other = [],[]
-        for b in c:
-            if b['type']!='tool_result':
-                other.append(b)
-                continue
-            cid,text = b['tool_use_id'],_tr_txt(b)
-            if not editable:
-                if b.get('is_error'): text = f'Encountered error: {text}'
-                elif text.startswith('Async agent launched successfully.'): text = 'Agent launched'
-            results.append(ToolResult(id=cid, name=names.get(cid), text=text))
-        if results: msgs.append(Entry('tool', results, **meta))
+        tools,other = partition(c, lambda b:b['type']=='tool_result')
+        if tools: msgs.append(Entry('tool', [_tool_result(b, names, editable) for b in tools], **meta))
         if not other: continue
         user = _norm_user(other)
         if editable: msgs.append(Entry('user', user.content, **meta))

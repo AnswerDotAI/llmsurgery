@@ -27,6 +27,8 @@ __all__ = ['AGY_HOME', 'AGY_APP_HOME', 'STEP_USER', 'STEP_ASST', 'STEP_CHECKPOIN
 
 # %% #eb21fccb
 import json, os, re, sqlite3, uuid
+from contextlib import closing
+from functools import cached_property
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -41,13 +43,11 @@ from .utils import *
 def _pb_varint(n):
     "Encode unsigned integer `n` as a protobuf base-128 varint"
     out = bytearray()
-    while True:
-        b = n & 0x7f
+    while n >= 128:
+        out.append(n & 0x7f | 0x80)
         n >>= 7
-        if n: out.append(b | 0x80)
-        else:
-            out.append(b)
-            return bytes(out)
+    out.append(n)
+    return bytes(out)
 
 def _pb_read_varint(buf, pos):
     res = shift = 0
@@ -74,7 +74,7 @@ def _pb_decode(buf):
         out.append((fn, wt, v))
     return out
 
-def _pb_f_int(fn, v): return _pb_varint((fn << 3) | 0) + _pb_varint(v)
+def _pb_f_int(fn, v): return _pb_varint(fn << 3) + _pb_varint(v)
 def _pb_f_bytes(fn, b):
     if isinstance(b, str): b = b.encode('utf-8')
     return _pb_varint((fn << 3) | 2) + _pb_varint(len(b)) + b
@@ -115,39 +115,34 @@ def agy_homes(
     if isinstance(agy_home, (str, Path)): return [Path(agy_home)]
     return [Path(h) for h in agy_home]
 
-def _wal_active(path):
-    try: return Path(f'{path}-wal').stat().st_size > 0
-    except FileNotFoundError: return False
+def _wal_mtime(path):
+    try: st = Path(f'{path}-wal').stat()
+    except FileNotFoundError: return
+    if st.st_size: return st.st_mtime_ns
 
 def db_mtime_ns(
     path, # Path to a transcript file or SQLite `.db`
 ):
     "Modification time in nanoseconds, including a non-empty SQLite `-wal` file when present"
-    p = Path(path)
-    mt = p.stat().st_mtime_ns
-    try: st = Path(f'{p}-wal').stat()
-    except FileNotFoundError: return mt
-    return max(mt, st.st_mtime_ns) if st.st_size > 0 else mt
+    mt = Path(path).stat().st_mtime_ns
+    return max(mt, ifnone(_wal_mtime(path), mt))
 
 def cur_conv():
     "The current Antigravity conversation id, when running inside Antigravity"
     return os.environ.get('ANTIGRAVITY_CONVERSATION_ID')
 
 def _ro_conn(path):
-    q = 'mode=ro' if _wal_active(path) else 'mode=ro&immutable=1'
-    return sqlite3.connect(f'{Path(path).resolve().as_uri()}?{q}', uri=True)
+    q = 'mode=ro&immutable=1' if _wal_mtime(path) is None else 'mode=ro'
+    return closing(sqlite3.connect(f'{Path(path).resolve().as_uri()}?{q}', uri=True))
 
-def _summary_rows(agy_home=None):
-    rows = []
-    for h in agy_homes(agy_home):
-        p = h/'conversation_summaries.db'
-        if not p.exists(): continue
-        with _ro_conn(p) as con:
-            sql = ('SELECT conversation_id, title, workspace_uris, last_modified_time, parent_conversation_id, app_data_dir '
-                'FROM conversation_summaries ORDER BY last_modified_time DESC')
-            for r in con.execute(sql).fetchall():
-                rows.append(AttrDict(cid=r[0], title=r[1], workspace_uris=r[2], last_modified=r[3], parent=r[4], app_dir=r[5], home=h))
-    return sorted(rows, key=lambda r: r.last_modified, reverse=True)
+def _summary_rows(home):
+    p = home/'conversation_summaries.db'
+    if not p.exists(): return []
+    sql = ('SELECT conversation_id AS cid, title, workspace_uris, last_modified_time AS last_modified, '
+           'parent_conversation_id AS parent, app_data_dir AS app_dir FROM conversation_summaries')
+    with _ro_conn(p) as con:
+        con.row_factory = sqlite3.Row
+        return [AttrDict(row, home=home) for row in con.execute(sql)]
 
 def _db_for_summary(row):
     p = row.home/'conversations'/f'{row.cid}.db'
@@ -158,27 +153,62 @@ def _db_for_summary(row):
     return None
 
 # %% #de6e30da
+class _Conversations:
+    "Share the summary index across id, title and project lookups in one search."
+    def __init__(self, home): self.homes = agy_homes(home)
+
+    @cached_property
+    def summaries(self):
+        rows = (r for home in self.homes for r in _summary_rows(home))
+        return sorted(rows, key=lambda r: r.last_modified, reverse=True)
+
+    def files(self, prefix=''):
+        for h in self.homes: yield from (h/'conversations').glob(f'{prefix}*.db')
+
+    def file(self, ref):
+        if not ref: return None
+        if isinstance(ref, Path) or '/' in ref:
+            p = Path(ref)
+            return p if p.is_file() else None
+        found = {}
+        for p in self.files(ref): found.setdefault(p.stem, p)
+        if not found:
+            for r in self.summaries:
+                if r.cid.startswith(ref) and (p := _db_for_summary(r)): found.setdefault(r.cid, p)
+        return uniq_path(found.values(), ref)
+
+    def by_title(self, title):
+        for r in self.summaries:
+            if r.title == title and (p := _db_for_summary(r)): return r.cid, p
+        for h in self.homes:
+            for p in sorted((h/'annotations').glob('*.pbtxt'), key=os.path.getmtime, reverse=True):
+                m = re.search(r'title:\s*"([^"]+)"', p.read_text())
+                if m and m[1] == title and (db := self.file(p.stem)): return db.stem, db
+
+    def project(self, cwd):
+        target, found, seen = Path(cwd).resolve().as_uri(), {}, set()
+        for r in self.summaries:
+            seen.add(r.cid)
+            if r.parent: continue
+            try: uris = json.loads(r.workspace_uris) if r.workspace_uris else []
+            except ValueError: continue
+            if target in uris and (p := _db_for_summary(r)): found.setdefault(r.cid, p)
+        for p in self.files():
+            if p.stem in seen: continue
+            with _ro_conn(p) as con: uri, parent = _db_info(con)
+            if not parent and uri == target: found[p.stem] = p
+        if not found: raise FileNotFoundError(f'No Antigravity conversation for {Path(cwd).resolve()}')
+        return max(found.items(), key=lambda it: db_mtime_ns(it[1]))
+
 def conv_file(
     conv_id, # Conversation UUID, unique id prefix, or path to a `.db` file
     agy_home=None, # Antigravity app data directory, list of directories, or None for CLI and desktop
 ):
     "The conversation database for `conv_id`, if it exists"
-    if not conv_id: return None
-    if isinstance(conv_id, Path) or '/' in conv_id:
-        p = Path(conv_id)
-        return p if p.is_file() else None
-    found = {}
-    for h in agy_homes(agy_home):
-        cdir = h/'conversations'
-        if cdir.exists():
-            for p in sorted(cdir.glob(f'{conv_id}*.db')): found.setdefault(p.stem, p)
-    if not found:
-        for r in _summary_rows(agy_home):
-            if r.cid.startswith(conv_id) and (p := _db_for_summary(r)): found.setdefault(r.cid, p)
-    return uniq_path(found.values(), conv_id)
+    return _Conversations(agy_home).file(conv_id)
 
-def _db_info(path):
-    with _ro_conn(path) as con: row = con.execute("SELECT data FROM trajectory_metadata_blob WHERE id='main'").fetchone()
+def _db_info(con):
+    row = con.execute("SELECT data FROM trajectory_metadata_blob WHERE id='main'").fetchone()
     if not row or not row[0]: return '', ''
     fs = _pb_decode(row[0])
     uri = _pb_str(fs, 7) or (_pb_str(_pb_decode(ws), 1) if (ws := _pb_one(fs, 1)) else '')
@@ -189,50 +219,25 @@ def project_conv(
     agy_home=None, # Antigravity app data directory, list of directories, or None for CLI and desktop
 ):
     "The newest top-level `(conv_id, db_path)` for `cwd`"
-    target, found, seen = Path(cwd).resolve().as_uri(), {}, set()
-    for r in _summary_rows(agy_home):
-        seen.add(r.cid)
-        if r.parent: continue
-        try: uris = json.loads(r.workspace_uris) if r.workspace_uris else []
-        except ValueError: uris = []
-        if target in uris and (p := _db_for_summary(r)): found.setdefault(r.cid, p)
-    for h in agy_homes(agy_home):
-        cdir = h/'conversations'
-        if not cdir.exists(): continue
-        for p in cdir.glob('*.db'):
-            if p.stem in seen: continue
-            uri, parent = _db_info(p)
-            if not parent and uri == target: found[p.stem] = p
-    if not found: raise FileNotFoundError(f'No Antigravity conversation for {Path(cwd).resolve()}')
-    return max(found.items(), key=lambda it: db_mtime_ns(it[1]))
+    return _Conversations(agy_home).project(cwd)
 
 # %% #37391248
-def _conv_by_title(title, agy_home=None):
-    for r in _summary_rows(agy_home):
-        if r.title == title and (p := _db_for_summary(r)): return r.cid, p
-    for h in agy_homes(agy_home):
-        adir = h/'annotations'
-        if not adir.exists(): continue
-        for p in sorted(adir.glob('*.pbtxt'), key=lambda o: o.stat().st_mtime, reverse=True):
-            if m := re.search(r'title:\s*"([^"]+)"', p.read_text()):
-                if m[1] == title and (db := conv_file(p.stem, agy_home)): return db.stem, db
-    return None
-
 def resolve_conv(
     ref=None, # Conversation id, prefix, or title; current or project's newest if None
     cwd='.', # Project directory when resolving the newest conversation
     agy_home=None, # Antigravity app data directory, list of directories, or None for CLI and desktop
 ):
     "Resolve a conversation reference to `(conv_id, db_path)`"
+    store = _Conversations(agy_home)
     if ref is None:
-        if (cid := cur_conv()) and (p := conv_file(cid, agy_home)): return cid, p
-        return project_conv(cwd, agy_home)
-    if p := conv_file(ref, agy_home): return p.stem, p
-    if found := _conv_by_title(ref, agy_home): return found
+        if (cid := cur_conv()) and (p := store.file(cid)): return cid, p
+        return store.project(cwd)
+    if p := store.file(ref): return p.stem, p
+    if found := store.by_title(ref): return found
     raise FileNotFoundError(f'No Antigravity conversation for {ref!r}')
 
 # %% #a33d823f
-def _mk_meta(idx, source, traj_id, conv_id, step_id=None, ts=None, call_pb=None, gen_count=0):
+def _mk_meta(idx, source, traj_id, conv_id, ts, step_id=None, call_pb=None, gen_count=0):
     t = _pb_ts_bytes(ts)
     ref = _pb_f_bytes(1, traj_id) + _pb_f_int(2, idx) + (_pb_f_int(3, gen_count) if gen_count else b'') + _pb_f_bytes(4, conv_id)
     tr = _pb_f_bytes(1, _pb_f_int(1, STATUS_DONE) + _pb_f_bytes(2, t))
@@ -313,13 +318,16 @@ def _parse_step(idx, step_type, status, meta_b, err_b, payload_b):
         return AttrDict(**base, role='checkpoint', text=_pb_str(f30, 5), cutoff=_pb_one(f30, 12, idx), checkpoint_id=_pb_str(f30, 29))
     return AttrDict(**base, role='other', text='')
 
+def _read_steps(con, prompts=False):
+    sql = 'SELECT idx, step_type, status, metadata, error_details, step_payload FROM steps'
+    if prompts: sql += f' WHERE step_type={STEP_USER}'
+    return L(_parse_step(*r) for r in con.execute(sql + ' ORDER BY idx'))
+
 def load_steps(
     path, # Path to a conversation SQLite `.db` file
 ):
     "Decode every step in `path` in index order"
-    with _ro_conn(path) as con:
-        rows = con.execute('SELECT idx, step_type, status, metadata, error_details, step_payload FROM steps ORDER BY idx').fetchall()
-    return L(_parse_step(*r) for r in rows)
+    with _ro_conn(path) as con: return _read_steps(con)
 
 def load_conv(
     ref=None, # Conversation id, prefix, or title; current or project's newest if None
@@ -363,12 +371,12 @@ def prompt_hist(
 ):
     "User prompts retained in Antigravity conversation databases, oldest first"
     def rows(matches):
-        for h in agy_homes(agy_home):
-            for path in (h/'conversations').glob('*.db'):
-                uri,parent = _db_info(path)
+        for path in _Conversations(agy_home).files():
+            with _ro_conn(path) as con:
+                uri,parent = _db_info(con)
                 cwd = str(_uri_path(uri)) if uri else ''
                 if parent or not matches(cwd): continue
-                for s in load_steps(path):
+                for s in _read_steps(con, prompts=True):
                     if _is_prompt(s): yield s.created, cwd, path.stem, s.text, path
     return prompt_history(rows, project, since, pat)
 
@@ -381,13 +389,14 @@ _history_label = '[Compacted conversation history]\n'
 def _is_history(s): return s.step_type == STEP_SYS and s.tag in (_turn_tag, _history_tag)
 
 def _split_large(text, limit=_history_bytes):
-    buf = text.encode()
-    while len(buf) > limit:
-        end = buf.rfind(b'\n', 1, limit) + 1 or limit
+    buf, start = text.encode(), 0
+    while start+limit < len(buf):
+        end = buf.rfind(b'\n', start+1, start+limit) + 1 or start+limit
         while buf[end] & 0xc0 == 0x80: end -= 1
-        yield buf[:end].decode()
-        buf = buf[end:]
-    if buf: yield buf.decode()
+        if end<=start: raise ValueError('limit too small for a UTF-8 character')
+        yield buf[start:end].decode()
+        start = end
+    if start<len(buf): yield buf[start:].decode()
 
 def _checkpoint_idx(steps):
     return next((i for i in range(len(steps)-1, -1, -1) if steps[i].step_type == STEP_CHECKPOINT), -1)
@@ -555,8 +564,8 @@ def prepare_compaction(
 ):
     "Prepare an incremental synthetic compaction without writing to SQLite"
     cid, path = resolve_conv(ref, cwd, agy_home)
-    steps = load_steps(path)
     with _ro_conn(path) as con:
+        steps = _read_steps(con)
         row = con.execute('SELECT trajectory_id FROM trajectory_meta LIMIT 1').fetchone()
         gen_count = con.execute('SELECT count(*) FROM gen_metadata').fetchone()[0]
     traj_id = row[0] if row else cid
