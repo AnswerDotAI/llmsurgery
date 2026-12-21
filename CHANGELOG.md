@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.0.25
+
+### New Features
+
+- Skip child threads in `project_thread` so it returns the newest top-level thread ([#52](https://github.com/AnswerDotAI/llmsurgery/issues/52))
+
+
 ## 0.0.24
 
 ### New Features
