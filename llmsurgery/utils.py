@@ -1,7 +1,8 @@
-"Search native conversation records and display prompt history from each host."
+"Search session records, display prompt history and preserve raw records in editable dialogs."
 
 from datetime import datetime
 from fastcore.utils import *
+from aidialog.dialog import sprompt, sraw
 
 __all__ = ['MAXLEN', 'Hits', 'search_records', 'show_records', 'PromptHist', 'prompt_history']
 
@@ -13,8 +14,7 @@ def _map_strings(o, f):
     if is_listy(o): return [_map_strings(v,f) for v in o]
     return o
 
-def _trunc_deep(o, mx):
-    return _map_strings(o, lambda s: s if len(s)<=mx else s[:mx]+f'…[+{len(s)-mx} chars]')
+def _trunc_deep(o, mx): return _map_strings(o, lambda s: s if len(s)<=mx else s[:mx]+f'…[+{len(s)-mx} chars]')
 
 def _trunc_sz(s, mx): return truncstr(s, mx, suf=f'…[{humanize(len(s))}]')
 
@@ -72,3 +72,23 @@ def prompt_history(rows, project, since, pat):
         res.append(AttrDict(ts=ts, project=cwd, sid=sid, text=text, path=path))
     res.sort(key=lambda r:r.ts or datetime.min)
     return res
+
+def _dialog_prompts(dlg, msgs):
+    "Snapshot the prompt cells before inserting raws. A leading reply has an extra empty prompt."
+    prompts = iter(list(dlg.messages))
+    opening = next(prompts) if msgs and msgs[0].role!='user' else None
+    return prompts, opening
+
+def _restore_raws(dlg, records, key, is_prompt):
+    "Reinsert each turn's tagged raw cells before the next prompt."
+    cells = iter(dlg.messages)
+    def raws():
+        for m in cells:
+            if m.msg_type==sprompt: break
+            if m.msg_type==sraw and m.meta.get('rec_kind') and key in m.meta: yield dict(m.meta[key])
+    out = L()
+    for r in records:
+        if is_prompt(r): out.extend(raws())
+        out.append(r)
+    out.extend(raws())
+    return out

@@ -45,7 +45,7 @@ from aihist.hist import dlg2chat, chat2dlg
 from aidialog.dialog import *
 from .compact import *
 from .utils import *
-from .utils import _trunc_deep
+from .utils import _trunc_deep, _dialog_prompts, _restore_raws
 from fastclaude.session import *
 from fastclaude.core import astream
 
@@ -148,8 +148,7 @@ def reid_recs(
     recs,ids = [obj2dict(r) for r in recs],{}
     for i,r in enumerate(recs):
         for j,b in enumerate(_blocks(r)):
-            if b.get('type')=='tool_use':
-                ids[b['id']] = b['id'] = 'toolu_'+token(f'{key}:{i}:{j}')
+            if b.get('type')=='tool_use': ids[b['id']] = b['id'] = 'toolu_'+token(f'{key}:{i}:{j}')
             elif b.get('type')=='tool_result' and b.get('tool_use_id') in ids: b['tool_use_id'] = ids[b['tool_use_id']]
         uid = stable_uuid(f'{key}:{i}')
         if 'uuid' in r: ids[r['uuid']] = uid
@@ -210,19 +209,7 @@ def dlg2sess(
 ):
     "Write `dlg` as a Claude Code session for the project at `cwd`, returning the session id to resume; tagged raw messages re-emit their original records"
     recs = msgs2recs(dlg2msgs(dlg, aim_info), key=key, cwd=str(Path(cwd or '.').expanduser().resolve()))
-    raws,t = {},-1
-    for m in dlg.messages:
-        if m.msg_type==sprompt: t += 1
-        elif m.msg_type==sraw and m.meta.get('rec_kind'): raws.setdefault(t, []).append(dict(m.meta['rec']))
-    if raws:
-        out,t = [],-1
-        for r in recs:
-            if r['type']=='user' and rec_role(r)!='tool':
-                out += raws.get(t, [])
-                t += 1
-            out.append(r)
-        out += raws.get(t, [])
-        recs = out
+    recs = _restore_raws(dlg, recs, 'rec', lambda r:rec_role(r)=='user')
     return save_sess(recs, stable_uuid(f'{key}:{dlg.name}'), cwd)
 
 # %% #1cf53a7a
@@ -234,32 +221,10 @@ class ToolReference(Part, tag='tool_reference'):
 @patch(as_prop=True)
 def formatted(self:ToolReference): return f'<tool_reference tool="{self.tool_name}"/>'
 
+def _tr_txt(b): return '\n'.join(p.ctext for p in norm_tr_parts(b.get('content', '')))
+
+
 # %% #8caaf264
-_injected = ('Base directory for this skill:', 'Stop hook feedback:', '[Request interrupted by user]',
-    '<system-reminder>', '<command-', '<local-command-', '<bash-', '<environment_context>', '# AGENTS.md instructions')
-
-def _user_entry(r, msg, meta):
-    text = msg.text.strip()
-    if m := re.fullmatch(r'<task-notification>(.*?)</task-notification>', text, re.S):
-        fields = dict(re.findall(r'<(summary|status|event|result)>(.*?)</\1>', m[1], re.S))
-        summary,event = fields.get('summary', ''),fields.get('event', '')
-        if summary.startswith('Monitor event:') and (event=='ping' or event.startswith('[Monitor expired after')): return
-        name = re.match(r'Agent "([^"]+)"', summary)
-        label,status = name[1] if name else 'Task',fields.get('status', '')
-        if status and status!='completed': label += f' [{status}]'
-        body = fields.get('result') or ': '.join(filter(None, (summary, event))) or status
-        if body: return Entry.report(label, body.strip(), **meta)
-        return
-    if m := re.fullmatch(r'Another Claude session sent a message:\s*<agent-message\b([^>]*)>(.*?)</agent-message>', text, re.S):
-        sender = re.search(r'from="([^"]+)"', m[1])
-        return Entry.report(sender[1] if sender else 'Agent', m[2].strip(), **meta)
-    if r.get('isMeta') or text.startswith(_injected) or re.fullmatch(r'/[\w-]+(\s+\S+)?', text): return
-    return Entry('user', msg.content, **meta)
-
-# %% #16af5ac6
-def _tr_txt(b):
-    return '\n'.join(p.ctext for p in norm_tr_parts(b.get('content', '')))
-
 def _norm_user(content):
     items = []
     for b in content:
@@ -268,6 +233,34 @@ def _norm_user(content):
         else: raise ValueError(f"unsupported user block: {b['type']}")
     return mk_msg(items)
 
+_injected = ('Base directory for this skill:', 'Stop hook feedback:', '[Request interrupted by user]',
+    '<system-reminder>', '<command-', '<local-command-', '<bash-', '<environment_context>', '# AGENTS.md instructions')
+
+def _task_report(text, meta):
+    fields = dict(re.findall(r'<(summary|status|event|result)>(.*?)</\1>', text, re.S))
+    summary,event = fields.get('summary', ''),fields.get('event', '')
+    if summary.startswith('Monitor event:') and (event=='ping' or event.startswith('[Monitor expired after')): return
+    name = re.match(r'Agent "([^"]+)"', summary)
+    label,status = name[1] if name else 'Task',fields.get('status', '')
+    if status and status!='completed': label += f' [{status}]'
+    body = fields.get('result') or ': '.join(filter(None, (summary, event))) or status
+    if body: return Entry.report(label, body.strip(), **meta)
+
+def _user_entry(r, blocks, meta, editable, first):
+    msg = _norm_user(blocks)
+    if editable: return Entry('user', msg.content, **meta)
+    if r.get('isCompactSummary'):
+        if first: return Entry('user', msg.content, phase='context', **meta)
+        return
+    text = msg.text.strip()
+    if m := re.fullmatch(r'<task-notification>(.*?)</task-notification>', text, re.S): return _task_report(m[1], meta)
+    if m := re.fullmatch(r'Another Claude session sent a message:\s*<agent-message\b([^>]*)>(.*?)</agent-message>', text, re.S):
+        sender = re.search(r'from="([^"]+)"', m[1])
+        return Entry.report(sender[1] if sender else 'Agent', m[2].strip(), **meta)
+    if r.get('isMeta') or text.startswith(_injected) or re.fullmatch(r'/[\w-]+(\s+\S+)?', text): return
+    return Entry('user', msg.content, **meta)
+
+# %% #16af5ac6
 def _assistant_parts(content, names):
     parts = []
     for b in content:
@@ -307,12 +300,7 @@ def recs2chat(
             continue
         tools,other = partition(c, lambda b:b['type']=='tool_result')
         if tools: msgs.append(Entry('tool', [_tool_result(b, names, editable) for b in tools], **meta))
-        if not other: continue
-        user = _norm_user(other)
-        if editable: msgs.append(Entry('user', user.content, **meta))
-        elif r.get('isCompactSummary'):
-            if not msgs: msgs.append(Entry('user', user.content, phase='context', **meta))
-        elif entry := _user_entry(r, user, meta): msgs.append(entry)
+        if other and (entry:=_user_entry(r, other, meta, editable, first=not msgs)): msgs.append(entry)
     return entries(msgs)
 
 # %% #abc4a08a
@@ -323,27 +311,25 @@ def sess2dlg(
     mx=2000, # Maximum characters per rendered tool input/output string; None disables truncation (see `hist2fmt`)
     recs=None, # Already-loaded records; if given, `sid` and `cwd` are ignored
 ):
-    "The conversation of a session as a dialog, one prompt per user turn; `system` records ride along as tagged raws"
+    "Convert a session to an editable dialog with one prompt per user turn and a tagged raw cell for each system record"
     if recs is None:
         sid = sid or cur_sess(cwd)
         recs = load_sess(sid,cwd)
     recs = strip_think(sess_thread(L(recs)))
     msgs = recs2chat(recs, editable=True)
     dlg = chat2dlg(msgs, name or sid or 'session', mx=mx)
-    # `chat2dlg` opens with an empty prompt when the first message is a reply, as a fork's transcript does
-    prompts,t,anchor = [m for m in dlg.messages if m.msg_type==sprompt],-1 if not msgs or msgs[0].role=='user' else 0,None
-    for r in recs:
-        r = obj2dict(r)
-        if r['type']=='user' and rec_role(r)!='tool':
-            t += 1
-            anchor = prompts[t]
-            anchor.meta['timestamp'] = r.get('timestamp')
-        elif r['type']=='assistant':
-            if u := nested_idx(r,'message','usage'): prompts[t].meta['usage'] = u
-        elif r['type']=='system':
-            kw = dict(after=anchor) if anchor else dict(idx=0)
-            kind = ':'.join(filter(None,(r['type'],r.get('subtype'))))
-            anchor = dlg.mk_message('', msg_type=sraw, meta=dict(rec_kind=kind,rec=r), **kw)
+    prompts,opening = _dialog_prompts(dlg, msgs)
+    anchor = prompt = None
+    for r in map(obj2dict, recs):
+        if r['type']=='system':
+            kind = ':'.join(filter(None, ('system',r.get('subtype'))))
+            anchor = dlg.mk_message('', idx=0, after=anchor, msg_type=sraw, meta=dict(rec_kind=kind, rec=r))
+        elif r['type']=='user' and rec_role(r)=='user':
+            anchor = prompt = next(prompts)
+            prompt.meta['timestamp'] = r.get('timestamp')
+        elif r['type'] in ('assistant','user'):
+            if prompt is None: anchor = prompt = opening
+            if prompt is not None and (usage:=nested_idx(r,'message','usage')): prompt.meta['usage'] = usage
     return dlg
 
 # %% #3991610a
@@ -388,25 +374,21 @@ def sess_meta(recs):
 # %% #87077273
 def compact_records(recs, content, pre_toks, post_toks):
     "Create a tagged compact boundary, summary, and visible `/compact` records"
-    meta,tag = sess_meta(recs),dict(llmsurgeryCompact=True, llmsurgeryCompactVersion=1)
+    meta = dict(sess_meta(recs), llmsurgeryCompact=True, llmsurgeryCompactVersion=1)
     prior = max((o.get('compactMetadata', {}).get('cumulativeDroppedTokens', 0) for o in recs), default=0)
     boundary = mk_rec('system', '', cwd=meta['cwd'])
     boundary.pop('message')
-    boundary.update(meta)
-    boundary.update(tag)
     boundary.update(subtype='compact_boundary', content='', level='info', isMeta=False,
         compactMetadata=dict(preTokens=pre_toks, postTokens=post_toks, cumulativeDroppedTokens=prior+max(0, pre_toks-post_toks)))
     summary = mk_rec('user', content, cwd=meta['cwd'], ts=boundary['timestamp'],
         promptId=stable_uuid(f"{boundary['uuid']}:prompt"), isVisibleInTranscriptOnly=True, isCompactSummary=True)
-    summary.update(meta)
-    summary.update(tag)
-    summary['parentUuid'] = boundary['uuid']
     caveat = mk_rec('user', '<local-command-caveat>Caveat: The messages below were generated by the user while running local commands. DO NOT respond to these messages or otherwise consider them in your response unless the user explicitly asks you to.</local-command-caveat>', cwd=meta['cwd'])
     command = mk_rec('user', '<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args></command-args>', cwd=meta['cwd'])
     stdout = mk_rec('user', '<local-command-stdout>Compacted (ctrl+o to see full summary)</local-command-stdout>', cwd=meta['cwd'])
-    for prev,o in zip((summary,caveat,command), (caveat,command,stdout)): o['parentUuid'] = prev['uuid']
-    for o in (caveat,command,stdout): o.update(meta); o.update(tag)  # chkstyle: ignore
-    return L(boundary,summary,caveat,command,stdout)
+    records = L(boundary,summary,caveat,command,stdout)
+    for r in records: r.update(meta)
+    for prev,r in zip(records, records[1:]): r['parentUuid'] = prev['uuid']
+    return records
 
 # %% #d8ce7eef
 def compact_input(recs):
@@ -421,9 +403,9 @@ def prepare_compaction(ref, cwd='.', policy=compact_policy, enc=None):
     recs = load_sess(sid, cwd)
     prior,msgs = compact_input(recs)
     if not msgs: raise ValueError(f'No new messages to compact in {sid}')
-    new_chat = compact_chat(msgs, enc=enc, **policy)
+    new_chat = compact_chat(msgs, policy, enc)
     chat = join_compacts(prior, new_chat)
-    full = join_compacts(prior, compact_chat(msgs, enc=enc, **{k:10**9 for k in compact_policy}))
+    full = join_compacts(prior, compact_chat(msgs, {k:10**9 for k in compact_policy}, enc))
     content = compact_content(chat, path)
     pre_toks,post_toks = len_toks(full, enc),len_toks(content, enc)
     name = next((r.customTitle for r in reversed(recs) if r.type=='custom-title'), None)

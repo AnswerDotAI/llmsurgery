@@ -26,9 +26,9 @@ Docs: https://AnswerDotAI.github.io/llmsurgery/oai.md"""
 __all__ = ['CODEX_HOME', 'cur_thread', 'rollout_paths', 'rollout_file', 'resolve_thread', 'load_recs', 'load_history',
            'load_rollout', 'project_thread', 'local_records', 'thread_id', 'response_items', 'split_compaction',
            'active_items', 'codex_msg', 'codex_call', 'codex_output', 'parse_exec', 'exec_input', 'codex_custom_call',
-           'codex_custom_output', 'reid_items', 'codex_client', 'tool_turn', 'custom_turn', 'item_txt', 'item_role',
-           'conv_items', 'item_search', 'show_items', 'strip_reasoning', 'trunc_tools', 'curate_items', 'dlg2items',
-           'items2chat', 'items2dlg', 'thread2dlg', 'prompt_hist', 'prepare_compaction', 'append_compaction',
+           'codex_custom_output', 'codex_client', 'tool_turn', 'custom_turn', 'item_txt', 'item_role', 'conv_items',
+           'item_search', 'show_items', 'strip_reasoning', 'trunc_tools', 'reid_items', 'curate_items', 'dlg2items',
+           'prompt_hist', 'items2chat', 'items2dlg', 'thread2dlg', 'prepare_compaction', 'append_compaction',
            'compact_session']
 
 # %% #d29693fa
@@ -48,7 +48,7 @@ from aihist.hist import dlg2chat, chat2dlg
 from aidialog.dialog import *
 from .compact import *
 from .utils import *
-from .utils import _map_strings, _trunc_deep
+from .utils import _map_strings, _trunc_deep, _dialog_prompts, _restore_raws
 from fastclaude.session import uniq_path
 
 # %% #fd091c3b
@@ -59,13 +59,14 @@ def cur_thread():
     return os.environ.get('CODEX_THREAD_ID')
 
 # %% #6030ebfe
+def _open_rollout(path): return zstd.open(path) if Path(path).suffix=='.zst' else open(path, 'rb')
+
 def rollout_paths(store, pattern='*'):
     "Yield JSONL rollouts under `store` matching the filename stem glob `pattern`, preferring plain files over compressed copies"
     for p in Path(store).rglob(f'{pattern}.jsonl*'):
         if p.suffix=='.jsonl' or (p.name.endswith('.jsonl.zst') and not p.with_suffix('').exists()): yield p
 
-def _open_rollout(path): return zstd.open(path) if Path(path).suffix=='.zst' else open(path, 'rb')
-
+# %% #5ed27301
 def _rollout_metas(codex_home, pattern='*'):
     paths = rollout_paths(Path(codex_home)/'sessions', pattern)
     for path in sorted(paths, key=lambda p:p.stat().st_mtime, reverse=True):
@@ -156,7 +157,7 @@ def response_items(
 def split_compaction(
     recs, # Rollout records
 ):
-    "The latest native replacement history and response items recorded after it"
+    "The latest replacement history and response items recorded after it"
     idxs = [i for i,r in enumerate(recs) if r.get('type')=='compacted']
     if not idxs: return L(),response_items(recs)
     i = idxs[-1]
@@ -246,21 +247,6 @@ def codex_custom_output(call_id, output):
     "The result of a Codex custom tool call"
     if isinstance(output, str): output = [dict(type='input_text', text=output)]
     return dict(type='custom_tool_call_output', call_id=call_id, output=output)
-
-# %% #23599a7d
-def _reid(prefix, key): return prefix+'_'+uuid.uuid5(uuid.NAMESPACE_URL, key).hex
-
-def reid_items(
-    items, # Responses API items
-    key='', # Salt for deterministic IDs
-):
-    "Copies of `items` with response item and paired call IDs re-derived"
-    items,ids = [obj2dict(o) for o in items],{}
-    for i,o in enumerate(items):
-        for field in ('id','call_id'):
-            old = o.get(field)
-            if old and old not in ids: ids[old] = _reid(old.partition('_')[0], f'{key}:{i}:{field}')
-    return L(_map_strings(o, lambda s:ids.get(s,s)) for o in items)
 
 # %% #f4fffe3a
 def codex_client(codex_home=None):
@@ -371,6 +357,21 @@ def trunc_tools(
     return L(items)
 
 
+# %% #23599a7d
+def _reid(prefix, key): return prefix+'_'+uuid.uuid5(uuid.NAMESPACE_URL, key).hex
+
+def reid_items(
+    items, # Responses API items
+    key='', # Salt for deterministic IDs
+):
+    "Copies of `items` with response item and paired call IDs re-derived"
+    items,ids = [obj2dict(o) for o in items],{}
+    for i,o in enumerate(items):
+        for field in ('id','call_id'):
+            old = o.get(field)
+            if old and old not in ids: ids[old] = _reid(old.partition('_')[0], f'{key}:{i}:{field}')
+    return L(_map_strings(o, lambda s:ids.get(s,s)) for o in items)
+
 # %% #5aeb6a72
 def curate_items(
     recs, # Captured rollout records
@@ -381,6 +382,17 @@ def curate_items(
     items = strip_reasoning(active_items(recs))
     if mx is not None: items = trunc_tools(items,mx)
     return reid_items(items,key)
+
+# %% #7b73e471
+def _item_kind(o):
+    "Distinguish the two kinds of unpaired agent output from ordinary tool results."
+    typ = o['type']
+    if typ=='message': return o['role'] if o['role'] in ('user','assistant') else 'context'
+    if typ=='function_call_output' and o.get('namespace')=='agent' and 'call_id' not in o:
+        return 'goal' if o.get('name')=='goal_objective' else 'context'
+    if typ in ('compaction','additional_tools','configuration_update'): return 'context'
+    if typ in ('reasoning','ghost_snapshot','tool_search_call','tool_search_output'): return 'skip'
+    return typ
 
 # %% #401afdcd
 def _customize_items(items):
@@ -399,36 +411,9 @@ def dlg2items(
 ):
     "Responses API items for `dlg`, including native custom `exec` calls"
     items = _customize_items(denorm_msgs(dlg2chat(dlg,aim_info,plain=True)))
-    raws,t = {},-1
-    for m in dlg.messages:
-        if m.msg_type==sprompt: t += 1
-        elif m.msg_type==sraw and m.meta.get('item_kind'): raws.setdefault(t,[]).append(dict(m.meta['item']))
-    if not raws: return items
-    out,t = [],-1
-    for o in items:
-        if o['type']=='message' and o.get('role')=='user':
-            out += raws.get(t,[])
-            t += 1
-        out.append(o)
-    return L([*out,*raws.get(t,[])])
+    return _restore_raws(dlg, items, 'item', lambda o:_item_kind(o)=='user')
 
-# %% #7b73e471
-def _agent_context(o):
-    return o['type']=='function_call_output' and o.get('namespace')=='agent' and 'call_id' not in o
-
-def _ctx_item(o):
-    "Is `o` retained as raw context during dialog conversion?"
-    if o['type']=='message': return o['role'] not in ('user','assistant')
-    return o['type'] in ('compaction','additional_tools','agent_message','configuration_update') or _agent_context(o)
-
-def _skip_call(o, args):
-    "Omit bookkeeping calls and their paired outputs, keeping the task name on a spawn."
-    if o['type']=='custom_tool_call':
-        return re.fullmatch(r'\s*text\(await tools\.(clock__curr_time|goals__get_goal|goals__update_goal)\(\{[^{}]*\}\)\);?\s*', o['input'])
-    if o.get('namespace')!='collaboration': return False
-    if args.get('message','').startswith('gAAAAA'): del args['message']
-    return o['name']=='wait_agent' or (o['name'] in ('send_message','followup_task') and not args.get('message'))
-
+# %% #83b75ae3
 def _script_text(text, script):
     "Unwrap Codex script output and keep substantive results from mixed calls."
     text = re.sub(r'^Script completed\n(?:Wall time [\d.]+ seconds\n)?Output:\n', '', text)
@@ -446,11 +431,7 @@ def _output_text(output, script=None):
     if script: texts = (_script_text(t,script) for t in texts)
     return '\n'.join(t for t in texts if t)
 
-def _agent_report(o):
-    text = _output_text(o['content'])
-    if text.startswith('Message Type:'): text = text.split('\nPayload:\n', 1)[-1]
-    return text.strip()
-
+# %% #1ebcf6b0
 def _user_text(text):
     if text.startswith(('# AGENTS.md instructions', '<environment_context>', '<skill>', '<codex_internal_context source="goal">')): return ''
     if text.startswith('<codex_internal_context source="user_goal">'):
@@ -469,97 +450,12 @@ def _msg_parts(content, user=False):
     return parts
 
 # %% #2746cf3e
-def _prompt_parts(o, prev):
-    if o['type']=='message' and o['role']=='user': return _msg_parts(o['content'], user=True)
-    if o.get('name')!='goal_objective' or not _agent_context(o): return []
+def _prompt_parts(o, kind, prev):
+    if kind=='user': return _msg_parts(o['content'], user=True)
+    if kind!='goal': return []
     text = _output_text(o['output'])
     if prev and prev.get('role')=='user' and any(_user_text(p.get('text',''))==text for p in prev['content']): return []
     return [Text(text)]
-
-# %% #09444ee1
-def _call_parts(o):
-    if o['type']=='function_call': return o['name'],json.loads(o.get('arguments') or '{}')
-    src = o['input']
-    if call := parse_exec(src): return call.name,call.arguments
-    return 'exec',dict(input=src)
-
-def items2chat(
-    items, # Responses API items
-    editable=False, # Keep injected turns and tool envelopes for items2dlg, which saves other context in raw cells
-):
-    "Canonical messages for reading and compaction, with plaintext agent reports attributed to their authors"
-    return _items2chat(map(obj2dict, items), editable)
-
-def _items2chat(items, editable):
-    msgs,calls,skip = [],{},set()
-    def add(role, *parts): msgs.append(Entry(role, list(parts), author=o.get('author'), phase=o.get('phase'), **meta))
-    prev = None
-    for o in items:
-        typ = o['type']
-        meta = dict(created=o.get('timestamp'), uid=o.get('id'))
-        if not editable:
-            parts = _prompt_parts(o, prev)
-            prev = o
-            if parts: add('user', *parts)
-            if typ=='agent_message' and (report := _agent_report(o)): msgs.append(Entry.report(o['author'], report, **meta))
-        if _ctx_item(o): continue
-        if typ=='message':
-            if editable or o['role']=='assistant': add(o['role'], *_msg_parts(o['content']))
-        elif typ in ('function_call','custom_tool_call'):
-            cid = o['call_id']
-            name,args = _call_parts(o)
-            if not editable and _skip_call(o, args):
-                skip.add(cid)
-                continue
-            calls[cid] = name, o.get('input') if not editable else None
-            add('assistant', ToolUse(id=cid, name=name, arguments=args))
-        elif typ in ('function_call_output','custom_tool_call_output'):
-            cid = o['call_id']
-            if cid in skip: continue
-            name,script = calls.get(cid, (None,None))
-            text = _output_text(o.get('output',''), script)
-            add('tool', ToolResult(id=cid, name=name, text=text, raw=dict(custom=typ=='custom_tool_call_output')))
-        elif typ=='web_search_call':
-            cid = o.get('id') or f'ws_{len(msgs)}'
-            add('assistant', ToolUse(id=cid,name='web_search',arguments=o.get('action') or {}))
-            add('tool', ToolResult(id=cid,name='web_search',text=f"server tool {o.get('status','completed')}",raw=dict(custom=False)))
-        elif typ in ('reasoning','ghost_snapshot','tool_search_call','tool_search_output'): continue
-        else: raise ValueError(f'unsupported response item: {typ}')
-    return entries(msgs)
-
-# %% #44125d1f
-def items2dlg(
-    items, # Responses API items
-    name='thread', # Dialog name
-    mx=2000, # Maximum rendered tool string length
-):
-    "Editable dialog for `items`, preserving developer and compaction items as tagged raws"
-    items = L(obj2dict(o) for o in items)
-    dlg = chat2dlg(_items2chat(items, editable=True),name,mx=mx)
-    prompts = [m for m in dlg.messages if m.msg_type==sprompt]
-    raws,t = {},-1
-    for o in items:
-        if o['type']=='message' and o.get('role')=='user': t += 1
-        elif _ctx_item(o):
-            raws.setdefault(t,[]).append(o)
-    for t,group in reversed(list(raws.items())):
-        before = prompts[t+1] if t+1<len(prompts) else None
-        for o in reversed(group):
-            kw = dict(before=before) if before else dict(idx=-1)
-            before = dlg.mk_message('',msg_type=sraw,meta=dict(item_kind=o['type'],item=o),**kw)
-    return dlg
-
-def thread2dlg(
-    thread_id=None, # Thread UUID; current thread if None
-    codex_home=CODEX_HOME, # Codex home
-    name=None, # Dialog name
-    mx=2000, # Maximum rendered tool string length
-    recs=None, # Already-loaded rollout records
-):
-    "The active model history of a Codex thread as a dialog"
-    thread_id = thread_id or cur_thread()
-    recs = load_rollout(thread_id,codex_home) if recs is None else recs
-    return items2dlg(active_items(recs),name or thread_id or 'thread',mx)
 
 # %% #35d16257
 def prompt_hist(
@@ -578,19 +474,128 @@ def prompt_hist(
             prev = None
             for r in recs:
                 if r.get('type')!='response_item': continue
-                parts = _prompt_parts(r.payload, prev)
+                parts = _prompt_parts(r.payload, _item_kind(r.payload), prev)
                 prev = r.payload
                 if parts: yield r.get('timestamp'), cwd, tid, '\n'.join(p.text for p in parts if isinstance(p, Text)), path
     return prompt_history(rows, project, since, pat)
 
+# %% #58a492ab
+def _skip_call(o, args):
+    "Omit bookkeeping calls and their paired outputs, keeping the task name on a spawn."
+    if o['type']=='custom_tool_call':
+        return re.fullmatch(r'\s*text\(await tools\.(clock__curr_time|goals__get_goal|goals__update_goal)\(\{[^{}]*\}\)\);?\s*', o['input'])
+    if o.get('namespace')!='collaboration': return False
+    if args.get('message','').startswith('gAAAAA'): del args['message']
+    return o['name']=='wait_agent' or (o['name'] in ('send_message','followup_task') and not args.get('message'))
+
+# %% #09444ee1
+def _call_parts(o):
+    if o['type']=='function_call': return o['name'],json.loads(o.get('arguments') or '{}')
+    src = o['input']
+    if call := parse_exec(src): return call.name,call.arguments
+    return 'exec',dict(input=src)
+
+def _tool_part(o, calls, editable):
+    "Record what an output needs from its call. None means skip this pair, not an unknown call."
+    cid = o['call_id']
+    if o['type'] in ('function_call','custom_tool_call'):
+        name,args = _call_parts(o)
+        if not editable and _skip_call(o, args):
+            calls[cid] = None
+            return
+        calls[cid] = name, None if editable else o.get('input')
+        return ToolUse(id=cid, name=name, arguments=args)
+    call = calls.get(cid, (None,None))
+    if call is None: return
+    name,script = call
+    text = _output_text(o.get('output',''), script)
+    return ToolResult(id=cid, name=name, text=text, raw=dict(custom=o['type']=='custom_tool_call_output'))
+
+# %% #8b5fd7d1
+def _agent_report(o):
+    text = _output_text(o['content'])
+    if text.startswith('Message Type:'): text = text.split('\nPayload:\n', 1)[-1]
+    return text.strip()
+
+# %% #576573f7
+def items2chat(
+    items, # Responses API items
+    editable=False, # Keep injected turns and tool envelopes for items2dlg, which saves other context in raw cells
+):
+    "Canonical messages for reading and compaction, with plaintext agent reports attributed to their authors"
+    return _items2chat(map(obj2dict, items), editable)
+
+def _items2chat(items, editable):
+    msgs,calls,prev = [],{},None
+    def add(role, *parts): msgs.append(Entry(role, list(parts), author=o.get('author'), phase=o.get('phase'), **meta))
+    for o in items:
+        kind = _item_kind(o)
+        meta = dict(created=o.get('timestamp'), uid=o.get('id'))
+        if kind=='assistant' or (editable and kind=='user'): add(kind, *_msg_parts(o['content']))
+        elif kind in ('user','goal'):
+            if not editable and (parts:=_prompt_parts(o, kind, prev)): add('user', *parts)
+        elif kind=='agent_message':
+            if not editable and (report:=_agent_report(o)): msgs.append(Entry.report(o['author'], report, **meta))
+        elif kind=='web_search_call':
+            cid = o.get('id') or f'ws_{len(msgs)}'
+            add('assistant', ToolUse(id=cid, name='web_search', arguments=o.get('action') or {}))
+            add('tool', ToolResult(id=cid, name='web_search', text=f"server tool {o.get('status','completed')}", raw=dict(custom=False)))
+        elif kind in ('function_call','custom_tool_call','function_call_output','custom_tool_call_output'):
+            if part := _tool_part(o, calls, editable): add('assistant' if isinstance(part, ToolUse) else 'tool', part)
+        elif kind not in ('context','skip'): raise ValueError(f'unsupported response item: {kind}')
+        prev = o
+    return entries(msgs)
+
+# %% #44125d1f
+def items2dlg(
+    items, # Responses API items
+    name='thread', # Dialog name
+    mx=2000, # Maximum rendered tool string length
+):
+    "Editable dialog for `items`, preserving developer and compaction items as tagged raws"
+    items = L(obj2dict(o) for o in items)
+    msgs = _items2chat(items, editable=True)
+    dlg = chat2dlg(msgs, name, mx=mx)
+    prompts,opening = _dialog_prompts(dlg, msgs)
+    anchor = None
+    for o in items:
+        kind = _item_kind(o)
+        if kind=='user': anchor = next(prompts)
+        elif kind in ('context','agent_message','goal'):
+            anchor = dlg.mk_message('', idx=0, after=anchor, msg_type=sraw, meta=dict(rec_kind=o['type'], item=o))
+        elif opening is not None and kind!='skip': anchor,opening = opening,None
+    return dlg
+
+def thread2dlg(
+    thread_id=None, # Thread UUID; current thread if None
+    codex_home=CODEX_HOME, # Codex home
+    name=None, # Dialog name
+    mx=2000, # Maximum rendered tool string length
+    recs=None, # Already-loaded rollout records
+):
+    "The active model history of a Codex thread as a dialog"
+    thread_id = thread_id or cur_thread()
+    recs = load_rollout(thread_id,codex_home) if recs is None else recs
+    return items2dlg(active_items(recs),name or thread_id or 'thread',mx)
+
 # %% #68b28ed9
 def _ts(): return datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')
 
-def _compact_ctx(o):
-    "Standing instructions and tool definitions, without old per-turn notices"
-    if o['type']=='additional_tools': return True
-    if o['type']!='message' or o['role'] not in ('developer','system'): return False
-    return not _output_text(o['content']).startswith(('<command_sessions>', 'This looks like a question.', 'Bare approval covers ALL items proposed'))
+_turn_notices = {'current_time.reminder', 'exec.command_sessions', 'generic.turn_aborted', 'hooks.additional_context', 'persistent_mode.turn_budget'}
+
+def _compact_ctx(prior, items):
+    "Keep the previous history and one copy of each standing instruction and tool definition."
+    ctx = {}
+    for i,o in enumerate(prior+items):
+        if o['type']=='additional_tools': key = json.dumps(o['tools'], sort_keys=True)
+        elif o['type']=='message' and o['role'] in ('developer','system'):
+            kinds = nested_idx(o, 'internal_chat_message_metadata_passthrough', 'content_item_kinds')
+            if kinds and _turn_notices.issuperset(kinds): continue
+            key = o['role'],_output_text(o['content'])
+        elif i<len(prior): key = i
+        else: continue
+        ctx.setdefault(key, o)
+    return list(ctx.values())
 
 def _multi_agent_version(recs, tid):
     "Codex prefers this thread's session setting to the latest version in a turn or compaction"
@@ -605,18 +610,18 @@ def _multi_agent_version(recs, tid):
 
 # %% #27e47c0d
 def prepare_compaction(ref=None, codex_home=CODEX_HOME, policy=compact_policy, enc=None):
-    "Rebuild a synthetic compaction from the original response items without writing it"
+    "Prepare an incremental synthetic compaction without writing it"
     tid,path = resolve_thread(ref, codex_home)
     recs = load_history(path, codex_home)
-    items = response_items(recs)
-    chat = compact_chat(items2chat(items), enc=enc, **policy)
-    if not chat: raise ValueError(f'No items to compact in {tid}')
+    prior,items = split_compaction(recs)
+    chat = compact_chat(items2chat(items), policy, enc)
+    if not chat: raise ValueError(f'No new items to compact in {tid}')
     home = '' if codex_home==CODEX_HOME else f', codex_home={str(codex_home)!r}'
     content = compact_content(chat, f'`llmsurgery.oai.load_rollout({tid!r}{home})`')
     comps = [r.payload for r in recs if r.get('type')=='compacted']
     prev = comps[-1].get('window_id') if comps else nested_idx(recs[0], 'payload', 'context_window', 'window_id')
     first = comps[0].get('first_window_id') if comps else prev
-    ctx = items.filter(_compact_ctx)
+    ctx = _compact_ctx(prior, items)
     payload = dict(message='', replacement_history=ctx + [codex_msg('user', content)],
         window_number=len(comps)+1, first_window_id=first, previous_window_id=prev, window_id=str(uuid.uuid4()))
     if version:=_multi_agent_version(recs, tid): payload['resume_metadata'] = dict(multi_agent_version=version)

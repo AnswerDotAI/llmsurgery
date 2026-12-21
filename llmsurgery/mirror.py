@@ -56,11 +56,13 @@ def mirror_sess(
     store, # The store root `path` was found under
     path, # Transcript path
     root=None, # Mirror root; `MIRROR` if None
+    force=True, # Rewrite even if the notebook is up to date?
 ):
-    "Archive the transcript and write searchable prompt/reply cells. Return the mirror path."
+    "Archive one transcript. Return the path written or None if we skipped a fresh notebook."
     dest = mirror_path(host, store, path, root)
-    dest.parent.mkdir(parents=True, exist_ok=True)
     mtime = agy.db_mtime_ns(path)
+    if not force and dest.exists() and dest.stat().st_mtime_ns==mtime: return
+    dest.parent.mkdir(parents=True, exist_ok=True)
     records = load_records(host, path)
     dlg = records_dlg(host, records, path, name=dest.stem)
     dlg.meta['llmsurgery']['records'] = records
@@ -77,17 +79,17 @@ def index(
     force=False, # Rebuild every mirror, e.g. after the conversion logic changes?
     verbose=False, # Print each rebuilt mirror?
 ):
-    "Sync the mirror with all supported hosts' stores: a stat-only mtime check skips unchanged transcripts, stale ones are rebuilt, orphans kept, failures collected; the result carries the mirror `root`"
+    "Sync all three stores. Return the mirror root, paths built, number fresh and failures by source."
     built,fresh,failed = L(),0,L()
     for host,store,p in transcripts(ant_root, codex_home, agy_home):
-        d = mirror_path(host, store, p, root)
-        if not force and d.exists() and d.stat().st_mtime_ns == agy.db_mtime_ns(p):
-            fresh += 1
+        try: dest = mirror_sess(host, store, p, root, force=force)
+        except Exception as e:
+            failed.append((p, e))
             continue
-        try:
-            built.append(mirror_sess(host, store, p, root))
-            if verbose: print(built[-1])
-        except Exception as e: failed.append((p, e))
+        if dest is None: fresh += 1
+        else:
+            built.append(dest)
+            if verbose: print(dest)
     return AttrDict(built=built, fresh=fresh, failed=failed, root=Path(root or MIRROR))
 
 @call_parse
