@@ -4,7 +4,7 @@ Find, read, search, and edit Codex session rollouts on this machine.
 
 ## Rollout layout
 
-Codex stores plain `.jsonl` and compressed `.jsonl.zst` rollouts under `CODEX_HOME/sessions` in date partitions. Both are readable. Only plain rollouts support appending a compaction. Use `cur_thread` for a running thread's id, `rollout_file` to locate its file, or `project_thread` for the newest thread in a project. `resolve_thread` accepts an id or unique prefix. Thread-name lookup requires app-server.
+Codex stores plain `.jsonl` and compressed `.jsonl.zst` rollouts under `CODEX_HOME/sessions` in date partitions. Both are readable. Only plain rollouts support appending a compaction. Use `cur_thread` for a running thread's id, `rollout_file` to locate its file, or `project_thread` for the newest top-level thread in a project. `resolve_thread` accepts an id or unique prefix. Thread-name lookup requires app-server.
 
 A rollout records events in append order. Each line has a timestamp, record type, and payload. `response_item` records contain Responses API items. `response_items` extracts every such item. `active_items` reconstructs the history after the latest compaction replacement. `load_rollout` retains the complete event log.
 
@@ -127,9 +127,10 @@ def project_thread(
     cwd='.', # Project directory
     codex_home=CODEX_HOME, # Codex home containing sessions
 ):
-    "The newest `(thread_id, rollout_path)` for `cwd`"
+    "The `(thread_id, rollout_path)` of the most recently modified top-level thread in `cwd`"
     cwd = Path(cwd).resolve()
     for meta,path in _rollout_metas(codex_home):
+        if meta.get('parent_thread_id'): continue
         if Path(meta['cwd']).resolve()==cwd: return meta['id'],path
     raise FileNotFoundError(f'No Codex thread for {cwd}')
 
