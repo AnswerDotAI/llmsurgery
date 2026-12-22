@@ -28,6 +28,7 @@ __all__ = ['find_sess', 'recent_sess', 'load_records', 'records_entries', 'compa
 
 # %% #7ddfe77e
 from fastcore.script import call_parse, is_cli
+from fastcore.meta import delegates
 from fastcore.utils import *
 from fastcore.xdg import xdg_config_home
 import os, sys, tomllib
@@ -109,7 +110,7 @@ def records_dlg(
     records, # Records from load_records or the mirror
     path, # Original transcript path to cite
     name=None, # Dialog name; the transcript's stem if None
-    mx=None, # Maximum characters per rendered tool string
+    mx=None, # Maximum characters per rendered tool input/output string; None disables truncation
     since_compact=False, # Only the conversation since the last compaction?
     strip_tools=False, # Drop tool calls and their results entirely?
 ):
@@ -127,34 +128,32 @@ def records_dlg(
     return dlg
 
 # %% #378d7a67
+@delegates(records_dlg)
 def path_dlg(
     host, # `'ant'` for Claude, `'oai'` for Codex, `'agy'` for Antigravity
     path, # The transcript path, e.g. from `find_sess`
     name=None, # Dialog name; the transcript's stem if None
-    mx=None, # Maximum characters per rendered tool input/output string; None disables truncation
-    since_compact=False, # Only the conversation since the last compaction?
-    strip_tools=False, # Drop tool calls and their results entirely?
+    *,
     codex_home=None, # Follow inherited history under this Codex home; otherwise read just this file
+    **kwargs
 ):
     "The conversation of the transcript at `path` as a dialog held in memory, its nb meta recording source and time span. Read `doc(aidialog.dlgskill)` before using its dialog API."
     records = load_records(host, path, codex_home)
-    return records_dlg(host, records, path, name, mx, since_compact, strip_tools)
+    return records_dlg(host, records, path, name, **kwargs)
 
 # %% #4da387c9
+@delegates(path_dlg)
 def sess_dlg(
     ref=None, # Session id or unique id prefix; the current session if None
     cwd=None, # Project directory, for Claude sessions
     codex_home=None, # Codex home; `oai.CODEX_HOME` if None
     agy_home=None, # Antigravity app data directory, list of directories, or None for CLI and desktop
     name=None, # Dialog name; the transcript's id if None
-    mx=None, # Maximum characters per rendered tool input/output string; None disables truncation
-    since_compact=False, # Only the conversation since the last compaction?
-    strip_tools=False, # Drop tool calls and their results entirely?
+    **kwargs
 ):
     "The conversation of a Claude session, Codex thread, or Antigravity conversation as a dialog held in memory, ready to read or save. Search it with `find_msgs`. Read one message with `msg(id).view()`. Read `doc(aidialog.dlgskill)` before using any other dialog API."
     host,path = find_sess(ref, cwd, codex_home, agy_home)
-    return path_dlg(host, path, name or str(ref or path.stem), mx=mx, since_compact=since_compact, strip_tools=strip_tools,
-        codex_home=codex_home or oai.CODEX_HOME)
+    return path_dlg(host, path, name or str(ref or path.stem), codex_home=codex_home or oai.CODEX_HOME, **kwargs)
 
 # %% #2505b915
 @call_parse(pos=['ref'])
