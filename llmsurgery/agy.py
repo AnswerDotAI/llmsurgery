@@ -55,9 +55,8 @@ def _pb_f_bytes(fn, b):
     return _pb_varint((fn << 3) | 2) + _pb_varint(len(b)) + b
 
 # %% #cd016770
-def _pb_ts_bytes(dt=None):
-    "Encode a datetime as a protobuf Timestamp. None means the current UTC time."
-    dt = dt or datetime.now(timezone.utc)
+def _pb_ts_bytes(dt):
+    "Encode a datetime as a protobuf Timestamp."
     sec = int(dt.timestamp())
     return _pb_f_int(1, sec) + _pb_f_int(2, dt.microsecond * 1000)
 
@@ -126,7 +125,7 @@ def cur_conv():
 
 # %% #a33d823f
 def _mk_meta(idx, source, traj_id, conv_id, ts, step_id=None, call_pb=None, gen_count=0):
-    t = _pb_ts_bytes(ts)
+    t = _pb_ts_bytes(ts or datetime.now(timezone.utc))
     ref = _pb_f_bytes(1, traj_id) + _pb_f_int(2, idx) + (_pb_f_int(3, gen_count) if gen_count else b'') + _pb_f_bytes(4, conv_id)
     tr = _pb_f_bytes(1, _pb_f_int(1, STATUS_DONE) + _pb_f_bytes(2, t))
     m = _pb_f_bytes(1, t) + _pb_f_int(3, source)
@@ -399,7 +398,7 @@ def active_steps(
     return L(steps[max(0, _checkpoint_idx(steps)):])
 
 # %% #74bdff8d
-def _compact_step(idx, step_type, field, body, traj_id, conv_id, gen_count, ts=None):
+def _compact_step(idx, step_type, field, body, traj_id, conv_id, gen_count, ts):
     sid = uuid.uuid4().hex
     meta = _mk_meta(idx, 5, traj_id, conv_id, step_id=sid, ts=ts, gen_count=gen_count)
     return AttrDict(idx=idx, step_type=step_type, status=STATUS_DONE, step_id=sid,
@@ -568,10 +567,6 @@ def compact_history(steps, policy=compact_policy, enc=None):
     return _turn_text(turns)
 
 # %% #a8ae063e
-def _history_step(idx, text, tag, traj_id, conv_id, gen_count):
-    body = _pb_f_bytes(1, _history_label + text) + _pb_f_bytes(3, tag)
-    return _compact_step(idx, STEP_SYS, 114, body, traj_id, conv_id, gen_count)
-
 def prepare_compaction(
     ref=None, # Conversation id, prefix, or title; current or project's newest if None
     cwd='.', # Project directory
@@ -597,9 +592,14 @@ def prepare_compaction(
     last = next((s.idx for s in reversed(steps) if s.step_type != STEP_CHECKPOINT and not _is_history(s)), steps[-1].idx)
     source = f'Original conversation {cid} through step {last}. The following system messages contain its history, not new requests.'
     summary = compact_content(chat, path_ref, body=source)
+    ts = datetime.now(timezone.utc)
+    step = checkpoint_step(next_idx, summary, traj_id, cid, gen_count, ts)
+
+    def history_step(idx, text, tag):
+        body = _pb_f_bytes(1, _history_label + text) + _pb_f_bytes(3, tag)
+        return _compact_step(idx, STEP_SYS, 114, body, traj_id, cid, gen_count, ts)
     parts = ((p, _history_tag if j else _turn_tag) for turn in turns for j,p in enumerate(turn))
-    history = [_history_step(i, p, tag, traj_id, cid, gen_count) for i,(p,tag) in enumerate(parts, next_idx+1)]
-    step = checkpoint_step(next_idx, summary, traj_id, cid, gen_count)
+    history = [history_step(i, p, tag) for i,(p,tag) in enumerate(parts, next_idx+1)]
     return AttrDict(cid=cid, path=path, step=step, history=history, prior=prior, new_chat=new_chat, chat=chat, full=full,
         content=content, pre_toks=len_toks(full, enc), post_toks=len_toks(content, enc))
 

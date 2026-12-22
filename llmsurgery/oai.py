@@ -197,34 +197,32 @@ _MCP_TAILS = {  # display-only result forwarding, per codex version, with `r` fo
 
 def _exec_args(raw):
     "Arguments from the JSON or template-literal forms Codex currently emits"
-    try: return json5.loads(raw)
-    except ValueError: pass
-    m = _re_code_template.match(raw)
-    if not m: return None
-    raw_tag,code = m.groups()
+    if not (m := _re_code_template.match(raw)):
+        try: return json5.loads(raw)
+        except ValueError: return None
+    tag,code = m.groups()
     if '${' in code: return None
-    if raw_tag: return {'code':code}
-    if '\\' in code.replace(r'\\','').replace(r'\`',''): return None
-    return {'code':code.replace(r'\\','\\').replace(r'\`','`')}
+    if not tag:
+        if not re.fullmatch(r'(?:[^\\]|\\[\\`])*', code): return None
+        code = re.sub(r'\\([\\`])', r'\1', code)
+    return {'code':code}
 
 def parse_exec(src):
     "The logical nested tool call in a simple Codex `exec` input, or None"
-    if m := _re_kernel.match(src):
-        args = _exec_args('{code:'+m[2]+'}')
-        if args and isinstance(args.get('code'), str): return AttrDict(name='tools.mcp__clikernel__exec', arguments=args)
-        return None
-    if m := re.fullmatch(r'\s*text\(\(await tools\.exec_command\((\{.*\})\)\)\.output\);?\s*', src, re.S):
-        if args := _exec_args(m[1]): return AttrDict(name='tools.exec_command', arguments=args)
-        return None
-    m = _re_exec.match(src)
-    if not m: return None
-    var,tool,raw,tail = m.groups()
-    tail = re.sub(r'\s+', '', re.sub(rf'\b{re.escape(var)}\b', 'r', tail))
-    if tool=='exec_command': ok = tail=='text(r.output);'
-    elif tool.startswith('mcp__'): ok = tail in _MCP_TAILS
+    if kernel := _re_kernel.match(src):
+        tool,raw = 'mcp__clikernel__exec','{code:'+kernel[2]+'}'
+    elif m := re.fullmatch(r'\s*text\(\(await tools\.exec_command\((\{.*\})\)\)\.output\);?\s*', src, re.S):
+        tool,raw = 'exec_command',m[1]
+    elif m := _re_exec.match(src):
+        var,tool,raw,tail = m.groups()
+        tail = re.sub(r'\s+', '', re.sub(rf'\b{re.escape(var)}\b', 'r', tail))
+        if tool=='exec_command':
+            if tail!='text(r.output);': return None
+        elif not (tool.startswith('mcp__') and tail in _MCP_TAILS): return None
     else: return None
-    if not ok: return None
-    if arguments:=_exec_args(raw): return AttrDict(name='tools.'+tool, arguments=arguments)
+    if (args := _exec_args(raw)) is None: return None
+    if kernel and not isinstance(args.get('code'), str): return None
+    return AttrDict(name='tools.'+tool, arguments=args)
 
 
 # %% #2898e6ac
