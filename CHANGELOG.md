@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.0.26
+
+### Bug Fixes
+
+- Recognize Codex tool calls with empty arguments and align Antigravity checkpoint timestamps ([#53](https://github.com/AnswerDotAI/llmsurgery/pull/53)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.25
 
 ### New Features
