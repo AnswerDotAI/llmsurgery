@@ -383,12 +383,13 @@ def curate_items(
     return reid_items(items,key)
 
 # %% #7b73e471
-def _item_kind(o):
-    "Distinguish the two kinds of unpaired agent output from ordinary tool results."
+def _item_kind(o, editable=False):
+    "Distinguish goals from tool results. Editable dialogs keep goals and agent reports as raw context."
     typ = o['type']
     if typ=='message': return o['role'] if o['role'] in ('user','assistant') else 'context'
     if typ=='function_call_output' and o.get('namespace')=='agent' and 'call_id' not in o:
-        return 'goal' if o.get('name')=='goal_objective' else 'context'
+        typ = 'goal' if o.get('name')=='goal_objective' else 'context'
+    if editable and typ in ('agent_message','goal'): return 'context'
     if typ in ('compaction','additional_tools','configuration_update'): return 'context'
     if typ in ('reasoning','ghost_snapshot','tool_search_call','tool_search_output'): return 'skip'
     return typ
@@ -522,25 +523,22 @@ def items2chat(
     editable=False, # Keep injected turns and tool envelopes for items2dlg, which saves other context in raw cells
 ):
     "Canonical messages for reading and compaction, with plaintext agent reports attributed to their authors"
-    return _items2chat(map(obj2dict, items), editable)
-
-def _items2chat(items, editable):
     msgs,calls,prev = [],{},None
-    def add(role, *parts): msgs.append(Entry(role, list(parts), author=o.get('author'), phase=o.get('phase'), **meta))
+    def add(role, parts): msgs.append(Entry(role, parts, author=o.get('author'), phase=o.get('phase'), **meta))
     for o in items:
-        kind = _item_kind(o)
+        kind = _item_kind(o, editable)
         meta = dict(created=o.get('timestamp'), uid=o.get('id'))
-        if kind=='assistant' or (editable and kind=='user'): add(kind, *_msg_parts(o['content']))
+        if kind=='assistant' or (editable and kind=='user'): add(kind, _msg_parts(o['content']))
         elif kind in ('user','goal'):
-            if not editable and (parts:=_prompt_parts(o, kind, prev)): add('user', *parts)
+            if parts:=_prompt_parts(o, kind, prev): add('user', parts)
         elif kind=='agent_message':
-            if not editable and (report:=_agent_report(o)): msgs.append(Entry.report(o['author'], report, **meta))
+            if report:=_agent_report(o): msgs.append(Entry.report(o['author'], report, **meta))
         elif kind=='web_search_call':
             cid = o.get('id') or f'ws_{len(msgs)}'
-            add('assistant', ToolUse(id=cid, name='web_search', arguments=o.get('action') or {}))
-            add('tool', ToolResult(id=cid, name='web_search', text=f"server tool {o.get('status','completed')}", raw=dict(custom=False)))
+            add('assistant', [ToolUse(id=cid, name='web_search', arguments=obj2dict(o.get('action') or {}))])
+            add('tool', [ToolResult(id=cid, name='web_search', text=f"server tool {o.get('status','completed')}", raw=dict(custom=False))])
         elif kind in ('function_call','custom_tool_call','function_call_output','custom_tool_call_output'):
-            if part := _tool_part(o, calls, editable): add('assistant' if isinstance(part, ToolUse) else 'tool', part)
+            if part := _tool_part(o, calls, editable): add('assistant' if isinstance(part, ToolUse) else 'tool', [part])
         elif kind not in ('context','skip'): raise ValueError(f'unsupported response item: {kind}')
         prev = o
     return entries(msgs)
@@ -552,16 +550,16 @@ def items2dlg(
     mx=2000, # Maximum rendered tool string length
 ):
     "Editable dialog for `items`, preserving developer and compaction items as tagged raws"
-    items = L(obj2dict(o) for o in items)
-    msgs = _items2chat(items, editable=True)
+    items = L(items)
+    msgs = items2chat(items, editable=True)
     dlg = chat2dlg(msgs, name, mx=mx)
     prompts,opening = _dialog_prompts(dlg, msgs)
     anchor = None
     for o in items:
-        kind = _item_kind(o)
+        kind = _item_kind(o, editable=True)
         if kind=='user': anchor = next(prompts)
-        elif kind in ('context','agent_message','goal'):
-            anchor = dlg.mk_message('', idx=0, after=anchor, msg_type=sraw, meta=dict(rec_kind=o['type'], item=o))
+        elif kind=='context':
+            anchor = dlg.mk_message('', idx=0, after=anchor, msg_type=sraw, meta=dict(rec_kind=o['type'], item=obj2dict(o)))
         elif opening is not None and kind!='skip': anchor,opening = opening,None
     return dlg
 
