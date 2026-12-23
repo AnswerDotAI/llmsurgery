@@ -37,6 +37,7 @@ from aidialog.msg_parts import Text, ToolUse, ToolResult
 from aihist.hist import chat2dlg
 from fastclaude.session import uniq_path
 from .compact import *
+from .compact import _render_turns
 from .utils import *
 
 # %% #0ca6d780
@@ -109,6 +110,7 @@ AGY_HOME = Path.home()/'.gemini'/'antigravity-cli'
 AGY_APP_HOME = Path.home()/'.gemini'/'antigravity'
 
 STEP_USER, STEP_ASST, STEP_CHECKPOINT, STEP_SYS, STEP_TOOL = 14, 15, 23, 101, 132
+_step_field = {STEP_USER:19, STEP_ASST:20, STEP_CHECKPOINT:30, STEP_SYS:114, STEP_TOOL:140}
 STATUS_DONE, STATUS_CANCELED, STATUS_ERROR = 3, 6, 7
 
 def agy_homes(
@@ -124,17 +126,35 @@ def cur_conv():
     return os.environ.get('ANTIGRAVITY_CONVERSATION_ID')
 
 # %% #a33d823f
-def _mk_meta(idx, source, traj_id, conv_id, ts, step_id=None, call_pb=None, gen_count=0):
-    t = _pb_ts_bytes(ts or datetime.now(timezone.utc))
-    ref = _pb_f_bytes(1, traj_id) + _pb_f_int(2, idx) + (_pb_f_int(3, gen_count) if gen_count else b'') + _pb_f_bytes(4, conv_id)
-    tr = _pb_f_bytes(1, _pb_f_int(1, STATUS_DONE) + _pb_f_bytes(2, t))
-    m = _pb_f_bytes(1, t) + _pb_f_int(3, source)
-    if call_pb: m += _pb_f_bytes(4, call_pb)
-    return (m + _pb_f_bytes(8, t) + _pb_f_bytes(12, str(uuid.uuid4())) + _pb_f_bytes(20, ref) + _pb_f_bytes(26, tr)
-        + _pb_f_bytes(32, t) + _pb_f_bytes(35, step_id or uuid.uuid4().hex))
+class _Steps:
+    "Build steps for one trajectory at the same point in time."
+    def __init__(self, traj_id, conv_id, gen_count=0, ts=None):
+        self.time = _pb_ts_bytes(ts or datetime.now(timezone.utc))
+        self.traj = _pb_f_bytes(1, traj_id)
+        self.conv = (_pb_f_int(3, gen_count) if gen_count else b'') + _pb_f_bytes(4, conv_id)
+        self.transition = _pb_f_bytes(1, _pb_f_int(1, STATUS_DONE) + _pb_f_bytes(2, self.time))
 
-def _step_payload(step_type, status, meta, field, body):
-    return _pb_f_int(1, step_type) + _pb_f_int(4, status) + _pb_f_bytes(5, meta) + _pb_f_bytes(field, body)
+    def build(self, idx, step_type, body, source=5, call_pb=None, status=STATUS_DONE):
+        sid = uuid.uuid4().hex
+        ref = self.traj + _pb_f_int(2, idx) + self.conv
+        meta = _pb_f_bytes(1, self.time) + _pb_f_int(3, source)
+        if call_pb: meta += _pb_f_bytes(4, call_pb)
+        meta += (_pb_f_bytes(8, self.time) + _pb_f_bytes(12, str(uuid.uuid4())) + _pb_f_bytes(20, ref)
+                 + _pb_f_bytes(26, self.transition) + _pb_f_bytes(32, self.time) + _pb_f_bytes(35, sid))
+        payload = _pb_f_int(1, step_type) + _pb_f_int(4, status) + _pb_f_bytes(5, meta) + _pb_f_bytes(_step_field[step_type], body)
+        return AttrDict(idx=idx, step_type=step_type, status=status, step_id=sid, metadata=meta, step_payload=payload)
+
+    def checkpoint(self, idx, content):
+        cid_a, cid_b = uuid.uuid4().hex, uuid.uuid4().hex
+        ckpt = (_pb_f_bytes(5, content) + _pb_f_int(12, idx) + _pb_f_int(24, 1)
+            + _pb_f_int(27, 0) + _pb_f_bytes(28, cid_a) + _pb_f_bytes(29, cid_b))
+        step = self.build(idx, STEP_CHECKPOINT, ckpt)
+        step.checkpoint_id = cid_b
+        return step
+
+    def system(self, idx, text, tag):
+        body = _pb_f_bytes(1, text) + (_pb_f_bytes(3, tag) if tag else b'')
+        return self.build(idx, STEP_SYS, body)
 
 # %% #2f288074
 def _wal_mtime(path):
@@ -272,9 +292,9 @@ def _uri_path(uri):
     if not uri or not uri.startswith('file://'): return None
     return Path(unquote(urlparse(uri).path))
 
-def _tool_result_text(f140, err_bytes, status):
+def _tool_result_text(body, err_bytes, status):
     "Extract clean tool result text, preserving raw MCP `𝍁…𝍁` strings and error details"
-    f2 = _pb_nested(f140, 2)
+    f2 = _pb_nested(body, 2)
     for any_b in _pb_all(f2, 6):
         af = _pb_decode(any_b)
         if _pb_str(af, 1).endswith('.McpTool'):
@@ -300,30 +320,27 @@ def _parse_call(buf):
 def _parse_step(idx, step_type, status, meta_b, err_b, payload_b):
     pf = _pb_decode(payload_b)
     mf = _pb_decode(meta_b or _pb_one(pf, 5, b''))
-    base = AttrDict(idx=idx, step_type=step_type, status=status, created=_pb_ts(_pb_one(mf, 1)), step_id=_pb_str(mf, 35))
+    body = _pb_nested(pf, _step_field.get(step_type))
+    step = AttrDict(idx=idx, step_type=step_type, status=status, created=_pb_ts(_pb_one(mf, 1)), step_id=_pb_str(mf, 35))
     if step_type == STEP_USER:
-        f19 = _pb_nested(pf, 19)
-        txt = _pb_str(f19, 2) or ''.join(_pb_str(_pb_decode(b), 1) for b in _pb_all(f19, 3))
+        txt = _pb_str(body, 2) or ''.join(_pb_str(_pb_decode(b), 1) for b in _pb_all(body, 3))
         parts = [txt]
-        for media in map(_pb_decode, _pb_all(f19, 9)):
+        for media in map(_pb_decode, _pb_all(body, 9)):
             if _pb_str(media, 1).startswith('image/') and (path := _pb_str(media, 5)): parts.append(f'[attached image: {path}]')
-        return AttrDict(**base, role='user', text='\n'.join(filter(None, parts)))
-    if step_type == STEP_ASST:
-        f20 = _pb_nested(pf, 20)
-        calls = [_parse_call(b) for b in _pb_all(f20, 7)]
-        return AttrDict(**base, role='assistant', text=_pb_str(f20, 1), thinking=_pb_str(f20, 3), tool_calls=calls)
-    if step_type == STEP_TOOL:
+        step.update(role='user', text='\n'.join(filter(None, parts)))
+    elif step_type == STEP_ASST:
+        calls = [_parse_call(b) for b in _pb_all(body, 7)]
+        step.update(role='assistant', text=_pb_str(body, 1), thinking=_pb_str(body, 3), tool_calls=calls)
+    elif step_type == STEP_TOOL:
         call = _parse_call(_pb_one(mf, 4, b''))
-        f140 = _pb_nested(pf, 140)
-        txt = _tool_result_text(f140, err_b, status)
-        return AttrDict(**base, role='tool', call_id=call.id, tool_name=call.name, tool_args=call.arguments, text=txt)
-    if step_type == STEP_SYS:
-        f114 = _pb_nested(pf, 114)
-        return AttrDict(**base, role='system', text=_pb_str(f114, 1), tag=_pb_str(f114, 3))
-    if step_type == STEP_CHECKPOINT:
-        f30 = _pb_nested(pf, 30)
-        return AttrDict(**base, role='checkpoint', text=_pb_str(f30, 5), cutoff=_pb_one(f30, 12, idx), checkpoint_id=_pb_str(f30, 29))
-    return AttrDict(**base, role='other', text='')
+        txt = _tool_result_text(body, err_b, status)
+        step.update(role='tool', call_id=call.id, tool_name=call.name, tool_args=call.arguments, text=txt)
+    elif step_type == STEP_SYS:
+        step.update(role='system', text=_pb_str(body, 1), tag=_pb_str(body, 3))
+    elif step_type == STEP_CHECKPOINT:
+        step.update(role='checkpoint', text=_pb_str(body, 5), cutoff=_pb_one(body, 12, idx), checkpoint_id=_pb_str(body, 29))
+    else: step.update(role='other', text='')
+    return step
 
 # %% #6234453a
 def _read_steps(con, prompts=False):
@@ -398,12 +415,6 @@ def active_steps(
     return L(steps[max(0, _checkpoint_idx(steps)):])
 
 # %% #74bdff8d
-def _compact_step(idx, step_type, field, body, traj_id, conv_id, gen_count, ts):
-    sid = uuid.uuid4().hex
-    meta = _mk_meta(idx, 5, traj_id, conv_id, step_id=sid, ts=ts, gen_count=gen_count)
-    return AttrDict(idx=idx, step_type=step_type, status=STATUS_DONE, step_id=sid,
-        metadata=meta, step_payload=_step_payload(step_type, STATUS_DONE, meta, field, body))
-
 def checkpoint_step(
     idx, # Step index for the new `CHECKPOINT` row
     content, # Continuation document stored in checkpoint field `5`
@@ -413,12 +424,7 @@ def checkpoint_step(
     ts=None, # Timestamp datetime; current UTC time if None
 ):
     "Build protobuf `metadata` and `step_payload` bytes for a `CHECKPOINT` (`step_type = 23`) step"
-    cid_a, cid_b = uuid.uuid4().hex, uuid.uuid4().hex
-    ckpt = (_pb_f_bytes(5, content) + _pb_f_int(12, idx) + _pb_f_int(24, 1)
-        + _pb_f_int(27, 0) + _pb_f_bytes(28, cid_a) + _pb_f_bytes(29, cid_b))
-    step = _compact_step(idx, STEP_CHECKPOINT, 30, ckpt, traj_id, conv_id, gen_count, ts)
-    step.checkpoint_id = cid_b
-    return step
+    return _Steps(traj_id, conv_id, gen_count, ts).checkpoint(idx, content)
 
 # %% #5fc6ef9f
 _history_tag = 'llmsurgery_compact_history'
@@ -556,14 +562,15 @@ def _compact_turns(steps, policy, enc):
     turns,start = _prior_turns(steps)
     prior = _turn_text(turns)
     msgs = _steps2chat(steps, start)
-    for prompt,blocks in compact_turns(msgs, policy, enc):
+    added = list(compact_turns(msgs, policy, enc))
+    for prompt,blocks in added:
         if prompt or not turns: turns.append([])
         for block in blocks: _append_block(turns[-1], block)
-    return turns,prior,msgs
+    return turns,prior,msgs,added
 
 def compact_history(steps, policy=compact_policy, enc=None):
     "Render decoded steps for continuation, keeping the previous checkpoint and any saved turns"
-    turns,_,_ = _compact_turns(steps, policy, enc)
+    turns,*_ = _compact_turns(steps, policy, enc)
     return _turn_text(turns)
 
 # %% #a8ae063e
@@ -580,26 +587,20 @@ def prepare_compaction(
         steps = _read_steps(con)
         row = con.execute('SELECT trajectory_id FROM trajectory_meta LIMIT 1').fetchone()
         gen_count = con.execute('SELECT count(*) FROM gen_metadata').fetchone()[0]
-    traj_id = row[0] if row else cid
-    turns,prior,msgs = _compact_turns(steps, policy, enc)
+    turns,prior,msgs,added = _compact_turns(steps, policy, enc)
     if not msgs and not prior: raise ValueError(f'No steps to compact in {cid}')
-    chat = _turn_text(turns)
-    new_chat = chat[len(prior):].removeprefix('\n\n***\n\n').removeprefix('\n')
-    full = join_compacts(prior, compact_chat(msgs, {k:10**9 for k in compact_policy}, enc))
+    chat,new_chat = _turn_text(turns),_render_turns(added)
+    full = join_compacts(prior, compact_chat(msgs, full_policy, enc))
     path_ref = transcript_path(cid, path)
     content = compact_content(chat, path_ref)
     next_idx = steps[-1].idx + 1
     last = next((s.idx for s in reversed(steps) if s.step_type != STEP_CHECKPOINT and not _is_history(s)), steps[-1].idx)
     source = f'Original conversation {cid} through step {last}. The following system messages contain its history, not new requests.'
     summary = compact_content(chat, path_ref, body=source)
-    ts = datetime.now(timezone.utc)
-    step = checkpoint_step(next_idx, summary, traj_id, cid, gen_count, ts)
-
-    def history_step(idx, text, tag):
-        body = _pb_f_bytes(1, _history_label + text) + _pb_f_bytes(3, tag)
-        return _compact_step(idx, STEP_SYS, 114, body, traj_id, cid, gen_count, ts)
+    builder = _Steps(row[0] if row else cid, cid, gen_count)
+    step = builder.checkpoint(next_idx, summary)
     parts = ((p, _history_tag if j else _turn_tag) for turn in turns for j,p in enumerate(turn))
-    history = [history_step(i, p, tag) for i,(p,tag) in enumerate(parts, next_idx+1)]
+    history = [builder.system(i, _history_label+p, tag) for i,(p,tag) in enumerate(parts, next_idx+1)]
     return AttrDict(cid=cid, path=path, step=step, history=history, prior=prior, new_chat=new_chat, chat=chat, full=full,
         content=content, pre_toks=len_toks(full, enc), post_toks=len_toks(content, enc))
 
@@ -609,9 +610,9 @@ def append_compaction(
 ):
     "Append the checkpoint and any history steps together, then update the conversation index"
     steps = [compaction.step, *compaction.history]
-    sql = 'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload, step_format) VALUES (?, ?, ?, 0, ?, ?, 0)'
-    with sqlite3.connect(compaction.path) as con:
-        con.executemany(sql, ((s.idx, s.step_type, s.status, s.metadata, s.step_payload) for s in steps))
+    sql = ('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload, step_format) '
+           'VALUES (:idx, :step_type, :status, 0, :metadata, :step_payload, 0)')
+    with sqlite3.connect(compaction.path) as con: con.executemany(sql, steps)
     sdb = Path(compaction.path).parents[1]/'conversation_summaries.db'
     if sdb.exists():
         now = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S.%f+00:00')

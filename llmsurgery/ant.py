@@ -60,9 +60,8 @@ def rec_role(
     r, # A session record
 ):
     "The conversational role of `r`: a user record holding only tool results counts as `tool`"
-    r = obj2dict(r)
     c = r['message']['content']
-    if r['type']=='user' and isinstance(c, list) and c and all(b.get('type')=='tool_result' for b in c): return 'tool'
+    if r['type']=='user' and is_listy(c) and c and all(b.get('type')=='tool_result' for b in c): return 'tool'
     return r['type']
 
 # %% #70515bc9
@@ -144,30 +143,32 @@ def reid_recs(
     ts=None, # If given, set every record's timestamp to this
 ):
     "Deterministically re-derive record uuids, tool_use ids, and API metadata, so one capture gives one file"
-    def token(seed): return stable_uuid(seed).replace('-', '')[:24]
     recs,ids = [obj2dict(r) for r in recs],{}
+    def remap(obj, field):
+        if (old := obj.get(field)) in ids: obj[field] = ids[old]
     for i,r in enumerate(recs):
         for j,b in enumerate(_blocks(r)):
-            if b.get('type')=='tool_use': ids[b['id']] = b['id'] = 'toolu_'+token(f'{key}:{i}:{j}')
-            elif b.get('type')=='tool_result' and b.get('tool_use_id') in ids: b['tool_use_id'] = ids[b['tool_use_id']]
+            if b.get('type')=='tool_use': ids[b['id']] = b['id'] = api_id('toolu', f'{key}:{i}:{j}')
+            elif b.get('type')=='tool_result': remap(b, 'tool_use_id')
         uid = stable_uuid(f'{key}:{i}')
-        if 'uuid' in r: ids[r['uuid']] = uid
+        if prev := r.get('uuid'): ids[prev] = uid
         r['uuid'] = uid
         if ts: r['timestamp'] = ts
-        if r.get('type')=='assistant':
-            r['requestId'] = 'req_'+token(f'{uid}:req')
-            r['message']['id'] = 'msg_'+token(f'{uid}:msg')
+        if r.get('type')=='assistant': set_assistant_ids(r)
     for r in recs:
-        for k,v in r.items():
-            if isinstance(v, str) and v in ids: r[k] = ids[v]
+        for field in ('parentUuid','logicalParentUuid','leafUuid','sourceToolAssistantUUID','sourceToolUseID','parent_tool_use_id'): remap(r, field)
+        if att := r.get('attachment'): remap(att, 'toolUseID')
     return L(recs)
 
 # %% #58e65644
+def _name_records(sid, name):
+    return [dict(type='custom-title', customTitle=name, sessionId=sid), dict(type='agent-name', agentName=name, sessionId=sid)]
+
 def name_sess(sid, name, cwd=None):
-    "Name session `sid` and return it"
-    recs = [dict(type='custom-title', customTitle=name, sessionId=sid), dict(type='agent-name', agentName=name, sessionId=sid)]
-    with sess_file(sid, cwd).open('a') as f: f.writelines(xdumps(r)+'\n' for r in recs)
-    return sid
+    "Set the title of session `sid` and return its full id."
+    path = sess_file(sid, cwd)
+    append_recs(path, _name_records(path.stem, name))
+    return path.stem
 
 # %% #a6d54271
 def sess_by_name(name, cwd='.'):
@@ -233,27 +234,34 @@ def _norm_user(content):
         else: raise ValueError(f"unsupported user block: {b['type']}")
     return mk_msg(items)
 
-_injected = ('Base directory for this skill:', 'Stop hook feedback:', '[Request interrupted by user]',
+_injected = ('Base directory for this skill:', 'Stop hook feedback:', '[Request interrupted by user',
     '<system-reminder>', '<command-', '<local-command-', '<bash-', '<environment_context>', '# AGENTS.md instructions')
 
-def _task_report(text, meta):
+def _task_report(text, meta, monitors):
     fields = dict(re.findall(r'<(summary|status|event|result)>(.*?)</\1>', text, re.S))
     summary,event = fields.get('summary', ''),fields.get('event', '')
-    if summary.startswith('Monitor event:') and (event=='ping' or event.startswith('[Monitor expired after')): return
+    if summary.startswith('Monitor event:'):
+        if event=='ping' or event.startswith('[Monitor expired after') or (summary,event) in monitors: return
+        monitors.add((summary,event))
     name = re.match(r'Agent "([^"]+)"', summary)
     label,status = name[1] if name else 'Task',fields.get('status', '')
     if status and status!='completed': label += f' [{status}]'
     body = fields.get('result') or ': '.join(filter(None, (summary, event))) or status
     if body: return Entry.report(label, body.strip(), **meta)
 
-def _user_entry(r, blocks, meta, editable, first):
+def _user_entry(r, blocks, meta, editable, first, monitors):
     msg = _norm_user(blocks)
     if editable: return Entry('user', msg.content, **meta)
     if r.get('isCompactSummary'):
         if first: return Entry('user', msg.content, phase='context', **meta)
         return
+    origin = r.get('origin') or {}
+    if origin.get('kind')=='human': return Entry('user', msg.content, **meta)
+    if origin.get('kind')=='peer':
+        body = origin.get('handbackReportText') or origin['body']
+        return Entry.report(origin['from'], body.strip(), **meta)
     text = msg.text.strip()
-    if m := re.fullmatch(r'<task-notification>(.*?)</task-notification>', text, re.S): return _task_report(m[1], meta)
+    if m := re.fullmatch(r'<task-notification>(.*?)</task-notification>', text, re.S): return _task_report(m[1], meta, monitors)
     if m := re.fullmatch(r'Another Claude session sent a message:\s*<agent-message\b([^>]*)>(.*?)</agent-message>', text, re.S):
         sender = re.search(r'from="([^"]+)"', m[1])
         return Entry.report(sender[1] if sender else 'Agent', m[2].strip(), **meta)
@@ -269,7 +277,7 @@ def _assistant_parts(content, names):
         elif typ=='thinking': parts.append(Thinking(b.get('thinking','')))
         elif typ=='tool_use':
             names[b['id']] = b['name']
-            parts.append(ToolUse(id=b['id'], name=b['name'], arguments=b.get('input', {})))
+            parts.append(ToolUse(id=b['id'], name=b['name'], arguments=obj2dict(b.get('input', {}))))
         elif typ!='fallback': raise ValueError(f"unsupported assistant block: {typ}")
     return parts
 
@@ -280,27 +288,36 @@ def _tool_result(b, names, editable):
         elif text.startswith('Async agent launched successfully.'): text = 'Agent launched'
     return ToolResult(id=cid, name=names.get(cid), text=text)
 
+def _deliveries(recs):
+    "Claude records mid-turn deliveries as attachments rather than user records."
+    for r in recs:
+        a = r.get('attachment')
+        if a and a.get('type')=='queued_command':
+            if a.get('reportPointer'): continue
+            r = dict(r, type='user', origin=a.get('origin'), isMeta=a.get('isMeta'), message=dict(content=a['prompt']))
+        yield r
+
 def recs2chat(
     recs, # Session records, e.g. from `load_sess`
     editable=False, # Preserve user records as written, including injected turns, for sess2dlg
 ):
     "Claude conversation entries for reading and compaction"
-    msgs,names,seen = [],{},set()
-    for r in conv_recs(recs):
+    msgs,names,seen,monitors = [],{},set(),set()
+    for r in conv_recs(recs if editable else _deliveries(recs)):
         if not editable and (uid:=r.get('uuid')):
             if uid in seen: continue
             seen.add(uid)
-        r = obj2dict(r)
         c = r['message']['content']
         meta = dict(created=r.get('timestamp'), uid=r.get('uuid'))
         if isinstance(c, str): c = [dict(type='text', text=c)]
         if r['type']=='assistant':
             parts = _assistant_parts(c, names)
-            if parts: msgs.append(Entry('assistant', parts, **meta))
+            phase = 'final_answer' if r['message'].get('stop_reason')=='end_turn' else None
+            if parts: msgs.append(Entry('assistant', parts, phase=phase, **meta))
             continue
         tools,other = partition(c, lambda b:b['type']=='tool_result')
         if tools: msgs.append(Entry('tool', [_tool_result(b, names, editable) for b in tools], **meta))
-        if other and (entry:=_user_entry(r, other, meta, editable, first=not msgs)): msgs.append(entry)
+        if other and (entry:=_user_entry(r, other, meta, editable, not msgs, monitors)): msgs.append(entry)
     return entries(msgs)
 
 # %% #abc4a08a
@@ -315,21 +332,22 @@ def sess2dlg(
     if recs is None:
         sid = sid or cur_sess(cwd)
         recs = load_sess(sid,cwd)
-    recs = strip_think(sess_thread(L(recs)))
+    recs = strip_think(sess_thread(recs))
     msgs = recs2chat(recs, editable=True)
     dlg = chat2dlg(msgs, name or sid or 'session', mx=mx)
     prompts,opening = _dialog_prompts(dlg, msgs)
+    by_uid = {p.meta['uid']:p for p in prompts}
     anchor = prompt = None
-    for r in map(obj2dict, recs):
+    for r in recs:
         if r['type']=='system':
             kind = ':'.join(filter(None, ('system',r.get('subtype'))))
-            anchor = dlg.mk_message('', idx=0, after=anchor, msg_type=sraw, meta=dict(rec_kind=kind, rec=r))
-        elif r['type']=='user' and rec_role(r)=='user':
-            anchor = prompt = next(prompts)
+            anchor = dlg.mk_message('', idx=0, after=anchor, msg_type=sraw, meta=dict(rec_kind=kind, rec=obj2dict(r)))
+        elif r['uuid'] in by_uid:
+            anchor = prompt = by_uid[r['uuid']]
             prompt.meta['timestamp'] = r.get('timestamp')
         elif r['type'] in ('assistant','user'):
-            if prompt is None: anchor = prompt = opening
-            if prompt is not None and (usage:=nested_idx(r,'message','usage')): prompt.meta['usage'] = usage
+            if prompt is None and opening is not None: anchor = prompt = opening
+            if prompt is not None and (usage:=nested_idx(r,'message','usage')): prompt.meta['usage'] = obj2dict(usage)
     return dlg
 
 # %% #3991610a
@@ -339,10 +357,9 @@ def resolve_session(ref=None, cwd='.'):
     ref = ref or cur_sess(cwd)
     if ref is None: raise FileNotFoundError(f'No transcripts found for the project at {cwd}')
     path = sess_file(ref, cwd)
-    if path.exists(): return ref,path
-    path = sess_by_name(ref, cwd)
-    if path: return path.stem,path
-    raise FileNotFoundError(f'No session named or identified by {ref!r} in {cwd}')
+    if not path.exists(): path = sess_by_name(ref, cwd)
+    if not path: raise FileNotFoundError(f'No session named or identified by {ref!r} in {cwd}')
+    return path.stem,path
 
 # %% #558f940f
 def _is_synthetic_compact(r):
@@ -398,12 +415,12 @@ def prepare_compaction(ref, cwd='.', policy=compact_policy, enc=None):
     "Prepare an incremental synthetic compaction without writing it"
     cwd = Path(cwd).expanduser()
     sid,path = resolve_session(ref, cwd)
-    recs = load_sess(sid, cwd)
+    recs = load_recs(path)
     prior,msgs = compact_input(recs)
     if not msgs: raise ValueError(f'No new messages to compact in {sid}')
     new_chat = compact_chat(msgs, policy, enc)
     chat = join_compacts(prior, new_chat)
-    full = join_compacts(prior, compact_chat(msgs, {k:10**9 for k in compact_policy}, enc))
+    full = join_compacts(prior, compact_chat(msgs, full_policy, enc))
     content = compact_content(chat, path)
     pre_toks,post_toks = len_toks(full, enc),len_toks(content, enc)
     name = next((r.customTitle for r in reversed(recs) if r.type=='custom-title'), None)
@@ -413,8 +430,8 @@ def prepare_compaction(ref, cwd='.', policy=compact_policy, enc=None):
 # %% #20acff2d
 def append_compaction(compaction):
     "Append a prepared compaction and restore its session name"
-    with Path(compaction.path).open('a') as f: f.writelines(xdumps(o)+'\n' for o in compaction.records)
-    if compaction.name: name_sess(compaction.sid, compaction.name, compaction.cwd)
+    names = _name_records(compaction.sid, compaction.name) if compaction.name else []
+    append_recs(compaction.path, [*compaction.records, *names])
     return compaction.path
 
 # %% #448de8f6
