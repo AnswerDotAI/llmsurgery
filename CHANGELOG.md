@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.0.27
+
+### New Features
+
+- Preserve queued Claude messages and agent reports during compaction ([#54](https://github.com/AnswerDotAI/llmsurgery/pull/54)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.26
 
 ### Bug Fixes
