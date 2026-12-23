@@ -2,6 +2,11 @@
 
 <!-- do not remove -->
 
+## 0.0.28
+
+- Py 3.14 compat
+
+
 ## 0.0.27
 
 ### New Features
