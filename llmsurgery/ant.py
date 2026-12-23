@@ -376,9 +376,7 @@ def compact_records(recs, content, pre_toks, post_toks):
     "Create a tagged compact boundary, summary, and visible `/compact` records"
     meta = dict(sess_meta(recs), llmsurgeryCompact=True, llmsurgeryCompactVersion=1)
     prior = max((o.get('compactMetadata', {}).get('cumulativeDroppedTokens', 0) for o in recs), default=0)
-    boundary = mk_rec('system', '', cwd=meta['cwd'])
-    boundary.pop('message')
-    boundary.update(subtype='compact_boundary', content='', level='info', isMeta=False,
+    boundary = mk_envelope('system', meta['cwd'], subtype='compact_boundary', content='', level='info', isMeta=False,
         compactMetadata=dict(preTokens=pre_toks, postTokens=post_toks, cumulativeDroppedTokens=prior+max(0, pre_toks-post_toks)))
     summary = mk_rec('user', content, cwd=meta['cwd'], ts=boundary['timestamp'],
         promptId=stable_uuid(f"{boundary['uuid']}:prompt"), isVisibleInTranscriptOnly=True, isCompactSummary=True)
