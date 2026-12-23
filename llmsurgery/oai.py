@@ -32,8 +32,9 @@ __all__ = ['CODEX_HOME', 'cur_thread', 'rollout_paths', 'rollout_file', 'resolve
            'compact_session']
 
 # %% #d29693fa
-import json, json5, os, re, shutil, uuid
-from backports import zstd
+import json, json5, os, re, shutil, sys, uuid
+if sys.version_info >= (3,14): from compression import zstd
+else: from backports import zstd
 from pathlib import Path
 from datetime import datetime, timezone
 try:
