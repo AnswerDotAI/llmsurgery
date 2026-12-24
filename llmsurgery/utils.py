@@ -65,7 +65,9 @@ def prompt_history(rows, project, since, pat):
     if project: project = Path(project).expanduser().resolve()
     since = _local(since)
     res = PromptHist()
-    for ts,cwd,sid,text,path in rows(lambda cwd: not project or (cwd and project==Path(cwd).resolve())):
+    @functools.cache
+    def matches(cwd): return not project or (cwd and project==Path(cwd).resolve())
+    for ts,cwd,sid,text,path in rows(matches):
         if pat and not re.search(pat, text): continue
         ts = _local(ts)
         if since and (not ts or ts<since): continue

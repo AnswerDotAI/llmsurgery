@@ -78,12 +78,12 @@ def _pb_decode(buf):
         tag, pos = _pb_read_varint(buf, pos)
         fn, wt = tag >> 3, tag & 7
         if wt == 0: v, pos = _pb_read_varint(buf, pos)
-        elif wt == 1: v, pos = buf[pos:pos+8], pos+8
-        elif wt == 2:
-            ln, pos = _pb_read_varint(buf, pos)
-            v, pos = buf[pos:pos+ln], pos+ln
-        elif wt == 5: v, pos = buf[pos:pos+4], pos+4
-        else: raise ValueError(f'Unknown protobuf wire type {wt} at offset {pos}')
+        else:
+            if wt == 2: size, pos = _pb_read_varint(buf, pos)
+            elif wt == 1: size = 8
+            elif wt == 5: size = 4
+            else: raise ValueError(f'Unknown protobuf wire type {wt} at offset {pos}')
+            v, pos = buf[pos:pos+size], pos+size
         out.append((fn, wt, v))
     return out
 
@@ -317,17 +317,19 @@ def _parse_call(buf):
     name, args = _norm_call(_pb_str(fs, 2), args)
     return AttrDict(id=_pb_str(fs, 1), name=name, arguments=args)
 
+def _user_text(body):
+    txt = _pb_str(body, 2) or ''.join(_pb_str(_pb_decode(b), 1) for b in _pb_all(body, 3))
+    parts = [txt]
+    for media in map(_pb_decode, _pb_all(body, 9)):
+        if _pb_str(media, 1).startswith('image/') and (path := _pb_str(media, 5)): parts.append(f'[attached image: {path}]')
+    return '\n'.join(filter(None, parts))
+
 def _parse_step(idx, step_type, status, meta_b, err_b, payload_b):
     pf = _pb_decode(payload_b)
     mf = _pb_decode(meta_b or _pb_one(pf, 5, b''))
     body = _pb_nested(pf, _step_field.get(step_type))
     step = AttrDict(idx=idx, step_type=step_type, status=status, created=_pb_ts(_pb_one(mf, 1)), step_id=_pb_str(mf, 35))
-    if step_type == STEP_USER:
-        txt = _pb_str(body, 2) or ''.join(_pb_str(_pb_decode(b), 1) for b in _pb_all(body, 3))
-        parts = [txt]
-        for media in map(_pb_decode, _pb_all(body, 9)):
-            if _pb_str(media, 1).startswith('image/') and (path := _pb_str(media, 5)): parts.append(f'[attached image: {path}]')
-        step.update(role='user', text='\n'.join(filter(None, parts)))
+    if step_type == STEP_USER: step.update(role='user', text=_user_text(body))
     elif step_type == STEP_ASST:
         calls = [_parse_call(b) for b in _pb_all(body, 7)]
         step.update(role='assistant', text=_pb_str(body, 1), thinking=_pb_str(body, 3), tool_calls=calls)
