@@ -49,7 +49,7 @@ from aihist.hist import dlg2chat, chat2dlg
 from aidialog.dialog import *
 from .compact import *
 from .utils import *
-from .utils import _map_strings, _trunc_deep, _dialog_prompts, _restore_raws
+from .utils import _map_strings, _trunc_deep, _restore_raws
 from fastclaude.session import uniq_path
 
 # %% #fd091c3b
@@ -553,7 +553,8 @@ def items2dlg(
     items = L(items)
     msgs = items2chat(items, editable=True)
     dlg = chat2dlg(msgs, name, mx=mx)
-    prompts,opening = _dialog_prompts(dlg, msgs)
+    prompts = iter(list(dlg.messages))
+    opening = next(prompts) if msgs and msgs[0].role!='user' else None
     anchor = None
     for o in items:
         kind = _item_kind(o, editable=True)

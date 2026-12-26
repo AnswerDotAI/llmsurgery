@@ -34,18 +34,17 @@ __all__ = ['conv_recs', 'rec_role', 'sess_search', 'show_recs', 'prompt_hist', '
            'compact_input', 'prepare_compaction', 'append_compaction', 'compact_session', 'run_locked_agent']
 
 # %% #09dc6bf6
-import asyncio, base64, re
+import asyncio, re
 from dataclasses import dataclass
 from datetime import datetime
 from fastcore.utils import *
 from fastllm.anthropic import denorm_msgs, norm_tr_parts
-from fastllm.chat import mk_msg
 from aidialog.msg_parts import Msg, Part, Text, Thinking, ToolUse, ToolResult
 from aihist.hist import dlg2chat, chat2dlg
 from aidialog.dialog import *
 from .compact import *
 from .utils import *
-from .utils import _trunc_deep, _dialog_prompts, _restore_raws
+from .utils import _trunc_deep, _restore_raws
 from fastclaude.session import *
 from fastclaude.core import astream
 
@@ -226,14 +225,6 @@ def _tr_txt(b): return '\n'.join(p.ctext for p in norm_tr_parts(b.get('content',
 
 
 # %% #8caaf264
-def _norm_user(content):
-    items = []
-    for b in content:
-        if b['type']=='text': items.append(b['text'])
-        elif b['type']=='image': items.append(base64.b64decode(b['source']['data']))
-        else: raise ValueError(f"unsupported user block: {b['type']}")
-    return mk_msg(items)
-
 _injected = ('Base directory for this skill:', 'Stop hook feedback:', '[Request interrupted by user',
     '<system-reminder>', '<command-', '<local-command-', '<bash-', '<environment_context>', '# AGENTS.md instructions')
 
@@ -250,13 +241,14 @@ def _task_report(text, meta, monitors):
     if body: return Entry.report(label, body.strip(), **meta)
 
 def _user_entry(r, blocks, meta, editable, first, monitors):
-    msg = _norm_user(blocks)
-    if editable: return Entry('user', msg.content, **meta)
-    if r.get('isCompactSummary'):
-        if first: return Entry('user', msg.content, phase='context', **meta)
-        return
+    for b in blocks:
+        if b['type']=='text' or (b['type']=='image' and b['source']['type']=='base64'): continue
+        raise ValueError(f"unsupported user block: {b['type']}")
+    context = not editable and r.get('isCompactSummary')
+    msg = Entry('user', norm_tr_parts(blocks), phase='context' if context else None, **meta)
+    if context: return msg if first else None
     origin = r.get('origin') or {}
-    if origin.get('kind')=='human': return Entry('user', msg.content, **meta)
+    if editable or origin.get('kind')=='human': return msg
     if origin.get('kind')=='peer':
         body = origin.get('handbackReportText') or origin['body']
         return Entry.report(origin['from'], body.strip(), **meta)
@@ -266,7 +258,7 @@ def _user_entry(r, blocks, meta, editable, first, monitors):
         sender = re.search(r'from="([^"]+)"', m[1])
         return Entry.report(sender[1] if sender else 'Agent', m[2].strip(), **meta)
     if r.get('isMeta') or text.startswith(_injected) or re.fullmatch(r'/[\w-]+(\s+\S+)?', text): return
-    return Entry('user', msg.content, **meta)
+    return msg
 
 # %% #16af5ac6
 def _assistant_parts(content, names):
@@ -333,10 +325,9 @@ def sess2dlg(
         sid = sid or cur_sess(cwd)
         recs = load_sess(sid,cwd)
     recs = strip_think(sess_thread(recs))
-    msgs = recs2chat(recs, editable=True)
-    dlg = chat2dlg(msgs, name or sid or 'session', mx=mx)
-    prompts,opening = _dialog_prompts(dlg, msgs)
-    by_uid = {p.meta['uid']:p for p in prompts}
+    dlg = chat2dlg(recs2chat(recs, editable=True), name or sid or 'session', mx=mx)
+    by_uid = {p.meta.get('uid'):p for p in dlg}
+    opening = by_uid.pop(None, None)  # Only a leading reply's empty prompt has no record UUID.
     anchor = prompt = None
     for r in recs:
         if r['type']=='system':
