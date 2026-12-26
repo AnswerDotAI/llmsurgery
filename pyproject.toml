@@ -14,7 +14,7 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
 ]
-dependencies = ['fastcore>=2.2.37', 'python-fastllm>=0.0.66', 'aidialog>=0.0.41', 'aihist>=0.1.3', 'fastclaude>=0.0.12', 'json5', "backports.zstd; python_version < '3.14'", 'tiktoken']
+dependencies = ['fastcore>=2.2.37', 'python-fastllm>=0.0.66', 'aidialog>=0.0.41', 'aihist>=0.1.3', 'fastclaude>=0.0.13', 'json5', "backports.zstd; python_version < '3.14'", 'tiktoken']
 version = "0.0.29"
 
 [project.optional-dependencies]

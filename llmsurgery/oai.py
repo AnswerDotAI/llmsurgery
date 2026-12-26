@@ -301,13 +301,12 @@ def _item_txts(o):
 
 def item_txt(item):
     "Every readable string in a Responses item, joined"
-    return '\n'.join(_item_txts(obj2dict(item)))
+    return '\n'.join(_item_txts(item))
 
 
 # %% #0179fea4
 def item_role(item):
     "Conversation role of a Responses item"
-    item = obj2dict(item)
     if item['type']=='message': return item['role']
     if item['type'] in ('function_call','custom_tool_call'): return 'assistant'
     if item['type'] in ('function_call_output','custom_tool_call_output'): return 'tool'

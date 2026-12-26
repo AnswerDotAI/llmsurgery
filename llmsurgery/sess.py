@@ -63,8 +63,7 @@ def recent_sess(
     "The host with the newest transcript for `cwd`, and its path: `('ant'|'oai'|'agy', path)`"
     cwd = cwd or '.'
     found = {}
-    ap = max(ant.sess_dir(cwd).glob('*.jsonl'), key=os.path.getmtime, default=None)
-    if ap: found['ant'] = ap
+    if ap := ant.latest_transcript(cwd): found['ant'] = ap
     try: found['oai'] = oai.project_thread(cwd, codex_home or oai.CODEX_HOME)[1]
     except FileNotFoundError: pass
     try: found['agy'] = agy.project_conv(cwd, agy_home)[1]
