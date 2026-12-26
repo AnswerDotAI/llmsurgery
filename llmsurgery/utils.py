@@ -75,18 +75,12 @@ def prompt_history(rows, project, since, pat):
     res.sort(key=lambda r:r.ts or datetime.min)
     return res
 
-def _dialog_prompts(dlg, msgs):
-    "Snapshot the prompt cells before inserting raws. A leading reply has an extra empty prompt."
-    prompts = iter(list(dlg.messages))
-    opening = next(prompts) if msgs and msgs[0].role!='user' else None
-    return prompts, opening
-
 def _restore_raws(dlg, records, key, is_prompt):
     "Reinsert each turn's tagged raw cells before the next prompt."
     cells = iter(dlg.messages)
     def raws():
         for m in cells:
-            if m.msg_type==sprompt: break
+            if m.msg_type==sprompt and not m.skipped: break
             if m.msg_type==sraw and m.meta.get('rec_kind') and key in m.meta: yield dict(m.meta[key])
     out = L()
     for r in records:
