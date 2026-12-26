@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.0.29
+
+### Bug Fixes
+
+- Keep instructions in order when skipping prompts in Claude and Codex dialogs ([#55](https://github.com/AnswerDotAI/llmsurgery/pull/55)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.28
 
 - Py 3.14 compat
