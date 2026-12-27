@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.0.30
+
+### New Features
+
+- Include retained Claude Code history across compactions ([#56](https://github.com/AnswerDotAI/llmsurgery/pull/56)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.0.29
 
 ### Bug Fixes
