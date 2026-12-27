@@ -523,6 +523,9 @@ def items2chat(
     editable=False, # Keep injected turns and tool envelopes for items2dlg, which saves other context in raw cells
 ):
     "Canonical messages for reading and compaction, with plaintext agent reports attributed to their authors"
+    return entries(_decode_items(items, editable))
+
+def _decode_items(items, editable, raw=False):
     msgs,calls,prev = [],{},None
     def add(role, parts): msgs.append(Entry(role, parts, author=o.get('author'), phase=o.get('phase'), **meta))
     for o in items:
@@ -539,9 +542,10 @@ def items2chat(
             add('tool', [ToolResult(id=cid, name='web_search', text=f"server tool {o.get('status','completed')}", raw=dict(custom=False))])
         elif kind in ('function_call','custom_tool_call','function_call_output','custom_tool_call_output'):
             if part := _tool_part(o, calls, editable): add('assistant' if isinstance(part, ToolUse) else 'tool', [part])
+        elif raw and kind=='context': msgs.append(Message('', msg_type=sraw, meta=dict(rec_kind=o['type'], item=obj2dict(o))))
         elif kind not in ('context','skip'): raise ValueError(f'unsupported response item: {kind}')
         prev = o
-    return entries(msgs)
+    return msgs
 
 # %% #44125d1f
 def items2dlg(
@@ -550,19 +554,7 @@ def items2dlg(
     mx=2000, # Maximum rendered tool string length
 ):
     "Editable dialog for `items`, preserving developer and compaction items as tagged raws"
-    items = L(items)
-    msgs = items2chat(items, editable=True)
-    dlg = chat2dlg(msgs, name, mx=mx)
-    prompts = iter(list(dlg.messages))
-    opening = next(prompts) if msgs and msgs[0].role!='user' else None
-    anchor = None
-    for o in items:
-        kind = _item_kind(o, editable=True)
-        if kind=='user': anchor = next(prompts)
-        elif kind=='context':
-            anchor = dlg.mk_message('', idx=0, after=anchor, msg_type=sraw, meta=dict(rec_kind=o['type'], item=obj2dict(o)))
-        elif opening is not None and kind!='skip': anchor,opening = opening,None
-    return dlg
+    return chat2dlg(_decode_items(items, True, raw=True), name, mx=mx)
 
 def thread2dlg(
     thread_id=None, # Thread UUID; current thread if None
