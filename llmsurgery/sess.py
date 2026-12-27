@@ -4,7 +4,7 @@ Have a session id but don't know which host it belongs to? `find_sess` searches 
 
 `sess_dlg` opens the result as an aidialog dialog; the `sess2nb` command saves that dialog to a notebook. Use these functions to read a conversation, not to reproduce the host's complete transcript. They remove bookkeeping and recognize some injected user turns, such as skill instructions. By default they include recorded conversation from before compaction. `ant.sess2dlg`, `oai.thread2dlg`, and `agy.conv2dlg` retain more host context for editing.
 
-`sess_dlg` and `sess2nb` include conversation from before compaction by default. For Codex, they follow the thread's inherited history. A fork includes only the part of the parent conversation that existed at the fork point.
+`sess_dlg` and `sess2nb` include conversation from before compaction by default. For Claude, they reconstruct retained compaction ancestors from provenance and UUID boundaries. For Codex, they follow inherited history up to the fork point. Missing Claude ancestors produce an incomplete-history warning without discarding the available conversation.
 
 Set `since_compact=True` to read Claude's active message chain, Codex's replacement history and later items, or Antigravity's turns since the latest checkpoint. The reading filters still apply, so this is not an exact copy of the model's input.
 
@@ -137,7 +137,8 @@ def path_dlg(
     **kwargs
 ):
     "The conversation of the transcript at `path` as a dialog held in memory, its nb meta recording source and time span. Read `doc(aidialog.dlgskill)` before using its dialog API."
-    records = load_records(host, path, codex_home)
+    if host=='ant' and not kwargs.get('since_compact', False): records = ant.load_history(path)
+    else: records = load_records(host, path, codex_home)
     return records_dlg(host, records, path, name, **kwargs)
 
 # %% #4da387c9

@@ -291,7 +291,6 @@ from aidialog.dialog import *
 def compact_reply(reply, policy=compact_policy, enc=None, mark=''):
     "Render a saved reply using the conversation policy, without assistant markers by default"
     msgs = [Entry(m.role, m.content) for m in reply2chat(reply)]
-    if msgs and msgs[-1].text=='.': msgs.pop()
     return '\n'.join(compact_msg(m, policy, enc, mark=mark) for m in entries(msgs))
 
 # %% #73962ff1

@@ -11,7 +11,7 @@ Save a dialog with `write_ipynb` to search it alongside other notebooks. `rgapi.
 Use the record APIs to edit a session or inspect its metadata:
 
 - Find the transcript with `sess_file`, `cur_sess`, or `resolve_session`. The latter accepts a session ID or its `/rename` title.
-- Load it with `load_sess`, or use `load_recs` for an arbitrary path.
+- Load the local file with `load_sess` or `load_recs`. Use `load_history(path)` to include retained compaction ancestors.
 - Select the active chain with `sess_thread`. Use `conv_recs` to keep conversation records and `rec_role` to distinguish tool results from user messages.
 - Search with `sess_search`. Each hit has its record on `.rec`. Read surrounding records with `show_recs`.
 
@@ -30,11 +30,12 @@ Docs: https://AnswerDotAI.github.io/llmsurgery/ant.md"""
 # %% auto #0
 __all__ = ['conv_recs', 'rec_role', 'sess_search', 'show_recs', 'prompt_hist', 'is_think_rec', 'strip_think', 'trunc_tools',
            'reid_recs', 'name_sess', 'sess_by_name', 'fork_curated', 'dlg2msgs', 'dlg2sess', 'ToolReference',
-           'recs2chat', 'sess2dlg', 'resolve_session', 'split_compaction', 'sess_meta', 'compact_records',
-           'compact_input', 'prepare_compaction', 'append_compaction', 'compact_session', 'run_locked_agent']
+           'recs2chat', 'sess2dlg', 'resolve_session', 'split_compaction', 'load_history', 'sess_meta',
+           'compact_records', 'compact_input', 'prepare_compaction', 'append_compaction', 'compact_session',
+           'run_locked_agent']
 
 # %% #09dc6bf6
-import asyncio, re
+import asyncio, re, warnings
 from dataclasses import dataclass
 from datetime import datetime
 from fastcore.utils import *
@@ -49,11 +50,13 @@ from fastclaude.session import *
 from fastclaude.core import astream
 
 # %% #f9d47bbc
+def _is_conv(r): return r.get('type') in ('user','assistant') and 'message' in r
+
 def conv_recs(
     recs, # Session records, e.g. from `load_sess`
 ):
     "Just the records carrying conversation messages, dropping Claude Code's bookkeeping"
-    return L(r for r in recs if r.get('type') in ('user','assistant') and 'message' in r)
+    return L(r for r in recs if _is_conv(r))
 
 def rec_role(
     r, # A session record
@@ -294,23 +297,38 @@ def recs2chat(
     editable=False, # Preserve user records as written, including injected turns, for sess2dlg
 ):
     "Claude conversation entries for reading and compaction"
-    msgs,names,seen,monitors = [],{},set(),set()
-    for r in conv_recs(recs if editable else _deliveries(recs)):
+    return entries(_decode_recs(recs, editable))
+
+def _decode_recs(recs, editable, raw=False):
+    msgs,names,seen,monitors,prompt = [],{},set(),set(),None
+    for r in recs if editable else _deliveries(recs):
+        if raw and r['type']=='system':
+            kind = ':'.join(filter(None, ('system', r.get('subtype'))))
+            msgs.append(Message('', msg_type=sraw, meta=dict(rec_kind=kind, rec=obj2dict(r))))
+        if not _is_conv(r): continue
         if not editable and (uid:=r.get('uuid')):
             if uid in seen: continue
             seen.add(uid)
         c = r['message']['content']
         meta = dict(created=r.get('timestamp'), uid=r.get('uuid'))
         if isinstance(c, str): c = [dict(type='text', text=c)]
+        if raw and prompt is None and (r['type']=='assistant' or (c and c[0]['type']=='tool_result')):
+            prompt = Entry('user', [])
+            msgs.append(prompt)
         if r['type']=='assistant':
+            if raw and (usage:=r['message'].get('usage')): prompt.meta['usage'] = obj2dict(usage)
             parts = _assistant_parts(c, names)
             phase = 'final_answer' if r['message'].get('stop_reason')=='end_turn' else None
             if parts: msgs.append(Entry('assistant', parts, phase=phase, **meta))
             continue
         tools,other = partition(c, lambda b:b['type']=='tool_result')
         if tools: msgs.append(Entry('tool', [_tool_result(b, names, editable) for b in tools], **meta))
-        if other and (entry:=_user_entry(r, other, meta, editable, not msgs, monitors)): msgs.append(entry)
-    return entries(msgs)
+        if other and (entry:=_user_entry(r, other, meta, editable, not msgs, monitors)):
+            if raw:
+                prompt = entry
+                prompt.meta['timestamp'] = r.get('timestamp')
+            msgs.append(entry)
+    return msgs
 
 # %% #abc4a08a
 def sess2dlg(
@@ -325,21 +343,7 @@ def sess2dlg(
         sid = sid or cur_sess(cwd)
         recs = load_sess(sid,cwd)
     recs = strip_think(sess_thread(recs))
-    dlg = chat2dlg(recs2chat(recs, editable=True), name or sid or 'session', mx=mx)
-    by_uid = {p.meta.get('uid'):p for p in dlg}
-    opening = by_uid.pop(None, None)  # Only a leading reply's empty prompt has no record UUID.
-    anchor = prompt = None
-    for r in recs:
-        if r['type']=='system':
-            kind = ':'.join(filter(None, ('system',r.get('subtype'))))
-            anchor = dlg.mk_message('', idx=0, after=anchor, msg_type=sraw, meta=dict(rec_kind=kind, rec=obj2dict(r)))
-        elif r['uuid'] in by_uid:
-            anchor = prompt = by_uid[r['uuid']]
-            prompt.meta['timestamp'] = r.get('timestamp')
-        elif r['type'] in ('assistant','user'):
-            if prompt is None and opening is not None: anchor = prompt = opening
-            if prompt is not None and (usage:=nested_idx(r,'message','usage')): prompt.meta['usage'] = obj2dict(usage)
-    return dlg
+    return chat2dlg(_decode_recs(recs, True, raw=True), name or sid or 'session', mx=mx)
 
 # %% #3991610a
 def resolve_session(ref=None, cwd='.'):
@@ -371,6 +375,38 @@ def split_compaction(recs):
     while j<len(thread) and _is_compact_wrapper(thread[j]): j += 1
     prior = compact_body(rec_txt(thread[i])) if _is_synthetic_compact(thread[i]) else rec_txt(thread[i])
     return prior,thread[j:]
+
+# %% #1d5ee86e
+def _inherited_records(path, recs, seen):
+    head = first(conv_recs(recs))
+    if not head or not head.get('isCompactSummary'): return recs
+    refs = L(s['id'] for r in recs if r.get('type')=='derived-from' for s in r.get('sessions', ())
+        if s.get('type')=='claude_code_session' and s.get('via')=='compact' and s['id']!=path.stem).unique()
+    if not refs: return recs
+    boundary = first(r for r in recs if r.get('uuid')==head.get('parentUuid'))
+    cutoff = boundary.get('logicalParentUuid') if boundary else None
+    for sid in reversed(refs):
+        parent = path.with_name(f'{sid}.jsonl')
+        if not cutoff or parent in seen or not parent.exists(): continue
+        before = load_recs(parent)
+        i = next((i for i,r in enumerate(before) if r.get('uuid')==cutoff), None)
+        if i is not None: return _inherited_records(parent, before[:i+1], seen | {parent}) + recs
+    warnings.warn(f'Incomplete Claude history in {path}: the compaction ancestor before {cutoff} is unavailable. Exporting available records.', stacklevel=2)
+    return recs
+
+def load_history(
+    path, # Claude transcript path
+):
+    "Read a transcript and its retained compaction ancestors without duplicating record UUIDs"
+    path = Path(path).expanduser()
+    recs = _inherited_records(path, load_recs(path), {path})
+    out,seen = [],set()
+    for r in recs:
+        uid = r.get('uuid')
+        if uid and uid in seen: continue
+        if uid: seen.add(uid)
+        out.append(r)
+    return L(out)
 
 # %% #349542e6
 def sess_meta(recs):
