@@ -28,8 +28,8 @@ __all__ = ['CODEX_HOME', 'cur_thread', 'rollout_paths', 'rollout_file', 'resolve
            'active_items', 'codex_msg', 'codex_call', 'codex_output', 'parse_exec', 'exec_input', 'codex_custom_call',
            'codex_custom_output', 'codex_client', 'tool_turn', 'custom_turn', 'item_txt', 'item_role', 'conv_items',
            'item_search', 'show_items', 'strip_reasoning', 'trunc_tools', 'reid_items', 'curate_items', 'dlg2items',
-           'prompt_hist', 'items2chat', 'items2dlg', 'thread2dlg', 'prepare_compaction', 'append_compaction',
-           'compact_session']
+           'prompt_hist', 'items2chat', 'items2dlg', 'thread2dlg', 'compact_doc', 'prepare_compaction',
+           'append_compaction', 'compact_session']
 
 # %% #d29693fa
 import json, json5, os, re, shutil, sys, uuid
@@ -384,12 +384,11 @@ def curate_items(
 
 # %% #7b73e471
 def _item_kind(o, editable=False):
-    "Distinguish goals from tool results. Editable dialogs keep goals and agent reports as raw context."
+    "Classify a Responses item for reading or editable dialog conversion."
     typ = o['type']
     if typ=='message': return o['role'] if o['role'] in ('user','assistant') else 'context'
-    if typ=='function_call_output' and o.get('namespace')=='agent' and 'call_id' not in o:
-        typ = 'goal' if o.get('name')=='goal_objective' else 'context'
-    if editable and typ in ('agent_message','goal'): return 'context'
+    if typ=='function_call_output' and o.get('namespace')=='agent' and 'call_id' not in o: return 'context'
+    if editable and typ=='agent_message': return 'context'
     if typ in ('compaction','additional_tools','configuration_update'): return 'context'
     if typ in ('reasoning','ghost_snapshot','tool_search_call','tool_search_output'): return 'skip'
     return typ
@@ -449,14 +448,6 @@ def _msg_parts(content, user=False):
         else: raise ValueError(f"unsupported message content: {c['type']}")
     return parts
 
-# %% #2746cf3e
-def _prompt_parts(o, kind, prev):
-    if kind=='user': return _msg_parts(o['content'], user=True)
-    if kind!='goal': return []
-    text = _output_text(o['output'])
-    if prev and prev.get('role')=='user' and any(_user_text(p.get('text',''))==text for p in prev['content']): return []
-    return [Text(text)]
-
 # %% #35d16257
 def prompt_hist(
     project=None, # Only rollouts whose session cwd is this path
@@ -471,11 +462,9 @@ def prompt_hist(
             meta = first(r.payload for r in recs if r.get('type')=='session_meta') or {}
             tid,cwd = meta.get('id',''),meta.get('cwd','')
             if not matches(cwd): continue
-            prev = None
             for r in recs:
-                if r.get('type')!='response_item': continue
-                parts = _prompt_parts(r.payload, _item_kind(r.payload), prev)
-                prev = r.payload
+                if r.get('type')!='response_item' or _item_kind(r.payload)!='user': continue
+                parts = _msg_parts(r.payload['content'], user=True)
                 if parts: yield r.get('timestamp'), cwd, tid, '\n'.join(p.text for p in parts if isinstance(p, Text)), path
     return prompt_history(rows, project, since, pat)
 
@@ -526,14 +515,14 @@ def items2chat(
     return entries(_decode_items(items, editable))
 
 def _decode_items(items, editable, raw=False):
-    msgs,calls,prev = [],{},None
+    msgs,calls = [],{}
     def add(role, parts): msgs.append(Entry(role, parts, author=o.get('author'), phase=o.get('phase'), **meta))
     for o in items:
         kind = _item_kind(o, editable)
         meta = dict(created=o.get('timestamp'), uid=o.get('id'))
         if kind=='assistant' or (editable and kind=='user'): add(kind, _msg_parts(o['content']))
-        elif kind in ('user','goal'):
-            if parts:=_prompt_parts(o, kind, prev): add('user', parts)
+        elif kind=='user':
+            if parts:=_msg_parts(o['content'], user=True): add('user', parts)
         elif kind=='agent_message':
             if report:=_agent_report(o): msgs.append(Entry.report(o['author'], report, **meta))
         elif kind=='web_search_call':
@@ -544,7 +533,6 @@ def _decode_items(items, editable, raw=False):
             if part := _tool_part(o, calls, editable): add('assistant' if isinstance(part, ToolUse) else 'tool', [part])
         elif raw and kind=='context': msgs.append(Message('', msg_type=sraw, meta=dict(rec_kind=o['type'], item=obj2dict(o))))
         elif kind not in ('context','skip'): raise ValueError(f'unsupported response item: {kind}')
-        prev = o
     return msgs
 
 # %% #44125d1f
@@ -573,16 +561,15 @@ def _ts(): return datetime.now(timezone.utc).isoformat(timespec='milliseconds').
 
 _turn_notices = {'current_time.reminder', 'exec.command_sessions', 'generic.turn_aborted', 'hooks.additional_context', 'persistent_mode.turn_budget'}
 
-def _compact_ctx(prior, items):
-    "Keep the previous history and one copy of each standing instruction and tool definition."
+def _compact_ctx(items):
+    "Keep one copy of each standing instruction and tool definition."
     ctx = {}
-    for i,o in enumerate(prior+items):
+    for o in items:
         if o['type']=='additional_tools': key = json.dumps(o['tools'], sort_keys=True)
         elif o['type']=='message' and o['role'] in ('developer','system'):
             kinds = nested_idx(o, 'internal_chat_message_metadata_passthrough', 'content_item_kinds')
             if kinds and _turn_notices.issuperset(kinds): continue
             key = o['role'],_output_text(o['content'])
-        elif i<len(prior): key = i
         else: continue
         ctx.setdefault(key, o)
     return list(ctx.values())
@@ -599,35 +586,48 @@ def _multi_agent_version(recs, tid):
 
 
 # %% #27e47c0d
-def prepare_compaction(ref=None, codex_home=CODEX_HOME, policy=compact_policy, enc=None):
-    "Prepare an incremental synthetic compaction without writing it"
+def compact_doc(records, policy=compact_policy, enc=None, brief=False):
+    "Build a `CompactDoc` from the original rollout records through the latest turn."
+    def checkpoint(i):
+        r = records[i]
+        if r.get('type')!='compacted': return
+        if r.payload.get('compaction_response_id') is not None: return 'native',r.get('timestamp')
+        history = r.payload.get('replacement_history')
+        if history and history[-1].get('role')=='user' and _output_text(history[-1]['content']).startswith(brief_marker):
+            return 'brief',r.get('timestamp')
+    return CompactDoc.from_records(records, lambda rs: items2chat(response_items(rs)), checkpoint, policy, enc, brief)
+
+def prepare_compaction(ref=None, codex_home=CODEX_HOME, policy=compact_policy, enc=None, brief=False):
+    "Prepare a synthetic compaction without writing it"
     tid,path = resolve_thread(ref, codex_home)
     recs = load_history(path, codex_home)
-    prior,items = split_compaction(recs)
-    chat = compact_chat(items2chat(items), policy, enc)
-    if not chat: raise ValueError(f'No new items to compact in {tid}')
+    doc = compact_doc(recs, policy, enc, brief)
+    if not doc.chat: raise ValueError(f'No items to compact in {tid}')
     home = '' if codex_home==CODEX_HOME else f', codex_home={str(codex_home)!r}'
-    content = compact_content(chat, f'`llmsurgery.oai.load_rollout({tid!r}{home})`')
+    content = doc.content(f'`llmsurgery.oai.load_rollout({tid!r}{home})`')
     comps = [r.payload for r in recs if r.get('type')=='compacted']
     prev = comps[-1].get('window_id') if comps else nested_idx(recs[0], 'payload', 'context_window', 'window_id')
     first = comps[0].get('first_window_id') if comps else prev
-    ctx = _compact_ctx(prior, items)
+    ctx = _compact_ctx(active_items(recs))
     payload = dict(message='', replacement_history=ctx + [codex_msg('user', content)],
         window_number=len(comps)+1, first_window_id=first, previous_window_id=prev, window_id=str(uuid.uuid4()))
     if version:=_multi_agent_version(recs, tid): payload['resume_metadata'] = dict(multi_agent_version=version)
     rec = dict(timestamp=_ts(), type='compacted', payload=payload)
     if (o := recs[-1].get('ordinal')) is not None: rec['ordinal'] = o+1
-    return AttrDict(tid=tid, path=path, rec=rec, chat=chat, content=content, post_toks=len_toks(content,enc))
+    return AttrDict(tid=tid, path=path, rec=rec, chat=doc.chat, content=content, post_toks=len_toks(content,enc))
 
 # %% #9bbb52a6
 def append_compaction(compaction):
     "Append a prepared compaction record to a plain JSONL rollout"
     if Path(compaction.path).suffix=='.zst': raise ValueError('Compressed rollouts are read-only')
+    limit = 10_485_760
+    size = len(compaction.rec['payload']['replacement_history'][-1]['content'][0]['text'])
+    if size>limit: raise ValueError(f'Compaction has {size:,} characters. Codex allows {limit:,}. Try codexcompact {compaction.tid} --brief.')
     with Path(compaction.path).open('a') as f: f.write(json.dumps(obj2dict(compaction.rec))+'\n')
     return compaction.path
 
-def compact_session(ref=None, codex_home=CODEX_HOME, policy=compact_policy, enc=None):
+def compact_session(ref=None, codex_home=CODEX_HOME, policy=compact_policy, enc=None, brief=False):
     "Generate and append a synthetic thread compaction"
-    compaction = prepare_compaction(ref, codex_home, policy, enc)
+    compaction = prepare_compaction(ref, codex_home, policy, enc, brief)
     append_compaction(compaction)
     return compaction

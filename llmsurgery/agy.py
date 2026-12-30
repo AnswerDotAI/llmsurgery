@@ -6,7 +6,7 @@ Find, read, search, and compact Antigravity CLI and desktop conversations stored
 
 Antigravity CLI stores each conversation as a SQLite database under `AGY_HOME/conversations/<id>.db`, alongside a summary index at `AGY_HOME/conversation_summaries.db` and JSONL transcript mirrors under `AGY_HOME/brain/<id>/.system_generated/logs/`. Desktop conversations use the same schema under `AGY_APP_HOME` (`~/.gemini/antigravity`). Passing `agy_home=None` searches both directories. Use `cur_conv` for a running session's id, `conv_file` to locate a database by id or unique prefix, `project_conv` for the newest conversation in a project, `resolve_conv` to accept an id, prefix, or title, and `prompt_hist` to recover earlier user prompts.
 
-The `steps` table stores ordered protobuf records: user inputs (`14`), planner responses (`15`), tool results (`132`), system messages (`101`) and compaction checkpoints (`23`). `load_steps` decodes them, unwraps `call_mcp_tool` and reads available offloaded results. `active_steps` starts at the latest checkpoint. `steps2chat` turns decoded steps into conversation entries with agent attribution. `compact_history` renders a continuation from those steps without opening the database.
+The `steps` table stores ordered protobuf records: user inputs (`14`), planner responses (`15`), tool results (`132`), system messages (`101`) and compaction checkpoints (`23`). `load_steps` decodes them, unwraps `call_mcp_tool` and reads available offloaded results. `active_steps` starts at the latest checkpoint. `steps2chat` turns decoded steps into conversation entries with agent attribution. `compact_doc` builds a `CompactDoc` from those steps without reopening the database.
 
 ## Reading workflow
 
@@ -22,7 +22,7 @@ Docs: https://AnswerDotAI.github.io/llmsurgery/agy.md"""
 __all__ = ['AGY_HOME', 'AGY_APP_HOME', 'STEP_USER', 'STEP_ASST', 'STEP_CHECKPOINT', 'STEP_SYS', 'STEP_TOOL', 'STATUS_DONE',
            'STATUS_CANCELED', 'STATUS_ERROR', 'agy_homes', 'cur_conv', 'db_mtime_ns', 'conv_file', 'project_conv',
            'resolve_conv', 'load_steps', 'load_conv', 'step_search', 'show_steps', 'prompt_hist', 'active_steps',
-           'checkpoint_step', 'split_compaction', 'steps2chat', 'conv2dlg', 'transcript_path', 'compact_history',
+           'checkpoint_step', 'split_compaction', 'steps2chat', 'conv2dlg', 'transcript_path', 'compact_doc',
            'prepare_compaction', 'append_compaction', 'compact_session']
 
 # %% #eb21fccb
@@ -37,7 +37,6 @@ from aidialog.msg_parts import Text, ToolUse, ToolResult
 from aihist.hist import chat2dlg
 from fastclaude.session import uniq_path
 from .compact import *
-from .compact import _render_turns
 from .utils import *
 
 # %% #0ca6d780
@@ -447,26 +446,19 @@ def _split_large(text, limit=_history_bytes):
     if start<len(buf): yield buf[start:].decode()
 
 # %% #4393c3ad
-def _prior_turns(steps):
-    i = _checkpoint_idx(steps)
-    if i < 0: return [], 0
-    j = i + 1
-    if j == len(steps) or not _is_history(steps[j]) or steps[j].tag != _turn_tag: return [list(_split_large(steps[i].text))], j
-    turns = []
-    while j < len(steps) and _is_history(s := steps[j]):
-        if s.tag == _turn_tag: turns.append([])
-        turns[-1].append(s.text.removeprefix(_history_label))
-        j += 1
-    return turns, j
-
-def _turn_text(turns): return join_compacts(*(''.join(t) for t in turns))
-
 def split_compaction(
     steps, # Decoded steps from `load_steps`
 ):
     "Return `(prior_summary, new_steps)` split at the latest `CHECKPOINT` step"
-    turns, start = _prior_turns(steps)
-    return _turn_text(turns), L(steps[start:])
+    i = _checkpoint_idx(steps)
+    if i < 0: return '', L(steps)
+    j,groups = i+1,[]
+    while j < len(steps) and _is_history(s := steps[j]):
+        if not groups or s.tag==_turn_tag: groups.append([])
+        groups[-1].append(s.text.removeprefix(_history_label))
+        j += 1
+    prior = join_compacts(*map(''.join, groups)) if groups else steps[i].text
+    return prior, L(steps[j:])
 
 # %% #f9966589
 def _agent_message(s, timers):
@@ -482,23 +474,30 @@ def _agent_message(s, timers):
     return sender,body.strip()
 
 def _board_posts(text):
-    try: return [(f"#{m['seq']} {m['agent']}", m['text']) for m in json.loads(text)['messages']]
-    except (ValueError, KeyError, TypeError): return []
+    try:
+        posts = json.loads(text)['messages']
+        if isinstance(posts, list) and all(isinstance(p, dict) and {'seq','agent','text'} <= p.keys() for p in posts): return posts
+    except (ValueError, KeyError, TypeError): pass
 
-def _report_tools(steps, start):
-    "A timer can predate the checkpoint. Only board reads in the new history replace tool calls."
-    timers,boards = {},{}
-    for i,s in enumerate(steps):
-        if s.step_type!=STEP_TOOL: continue
-        if s.tool_name=='schedule': timers[s.idx] = s.tool_args.get('Prompt')
-        elif i>=start and s.tool_name=='read_board' and (posts:=_board_posts(s.text)): boards[s.call_id] = posts
+def _report_tools(steps, source):
+    "Board posts in this range, and schedules that can fire across a checkpoint."
+    timers = {s.idx:s.tool_args.get('Prompt') for s in source if s.step_type==STEP_TOOL and s.tool_name=='schedule'}
+    boards,seen = {},set()
+    for s in steps:
+        if s.step_type==STEP_TOOL and s.tool_name=='read_board' and (posts:=_board_posts(s.text)) is not None:
+            boards[s.call_id] = []
+            for post in posts:
+                key = json.dumps(post, sort_keys=True)
+                if key in seen: continue
+                seen.add(key)
+                boards[s.call_id].append((f"#{post['seq']} {post['agent']}", post['text']))
     return timers,boards
 
 # %% #abb46cc3
-def _steps2chat(steps, start):
-    timers,boards = _report_tools(steps, start)
+def _steps2chat(steps, source):
+    timers,boards = _report_tools(steps, source)
     msgs = []
-    for s in steps[start:]:
+    for s in steps:
         meta = dict(created=s.created, uid=s.step_id)
         if _is_prompt(s): msgs.append(Entry('user', [Text(s.text)], **meta))
         elif s.step_type==STEP_ASST and (s.text or s.tool_calls):
@@ -506,13 +505,13 @@ def _steps2chat(steps, start):
             parts.extend(ToolUse(c.id, c.name, c.arguments) for c in s.tool_calls if c.id not in boards)
             msgs.append(Entry('assistant', parts, phase='commentary' if s.tool_calls else None, **meta))
         elif s.step_type==STEP_TOOL:
-            if posts:=boards.get(s.call_id): msgs.extend(Entry.report(a, t, **meta) for a,t in posts)
+            if s.call_id in boards: msgs.extend(Entry.report(a, t, **meta) for a,t in boards[s.call_id])
             else:
                 result = ToolResult(id=s.call_id, name=s.tool_name, arguments=s.tool_args, text=s.text)
                 msgs.append(Entry('tool', [result], **meta))
         elif s.step_type==STEP_SYS and (report := _agent_message(s, timers)):
             author,body = report
-            if not start and not msgs and s.tag=='agent_message':
+            if not msgs and steps[0].idx==source[0].idx and s.tag=='agent_message':
                 msgs.append(Entry('user', [Text(body)], phase='context', author=author, **meta))
             else: msgs.append(Entry.report(author, body, **meta))
     return entries(msgs)
@@ -522,7 +521,7 @@ def steps2chat(
     since_compact=False, # Only the conversation since the last checkpoint?
 ):
     "Conversation entries with agent reports and the original step IDs and timestamps"
-    return _steps2chat(steps, _checkpoint_idx(steps)+1 if since_compact else 0)
+    return _steps2chat(steps[_checkpoint_idx(steps)+1:] if since_compact else steps, steps)
 
 # %% #db9bf31a
 def conv2dlg(
@@ -551,29 +550,14 @@ def transcript_path(
     return p if p.exists() else Path(db_path)
 
 # %% #d09d52dc
-def _append_block(parts, block, limit=_history_bytes):
-    "Keep a call and its results together when they fit, then prefer whole messages over splitting any single message."
-    units = [('\n' if parts or i else '') + text for i,text in enumerate(block)]
-    whole = ''.join(units)
-    pieces = [whole] if len(whole.encode()) <= limit else (p for u in units for p in _split_large(u, limit))
-    for p in pieces:
-        if parts and len((parts[-1]+p).encode()) <= limit: parts[-1] += p
-        else: parts.append(p)
-
-def _compact_turns(steps, policy, enc):
-    turns,start = _prior_turns(steps)
-    prior = _turn_text(turns)
-    msgs = _steps2chat(steps, start)
-    added = list(compact_turns(msgs, policy, enc))
-    for prompt,blocks in added:
-        if prompt or not turns: turns.append([])
-        for block in blocks: _append_block(turns[-1], block)
-    return turns,prior,msgs,added
-
-def compact_history(steps, policy=compact_policy, enc=None):
-    "Render decoded steps for continuation, keeping the previous checkpoint and any saved turns"
-    turns,*_ = _compact_turns(steps, policy, enc)
-    return _turn_text(turns)
+def compact_doc(steps, policy=compact_policy, enc=None, brief=False):
+    "Render original steps using the latest completed native or brief checkpoint."
+    def checkpoint(i):
+        s = steps[i]
+        if s.step_type!=STEP_CHECKPOINT or s.status!=STATUS_DONE: return
+        if i+1==len(steps) or not _is_history(steps[i+1]): return 'native',s.created
+        if s.text.startswith(brief_marker): return 'brief',s.created
+    return CompactDoc.from_records(steps, lambda part:_steps2chat(part, steps), checkpoint, policy, enc, brief)
 
 # %% #a8ae063e
 def prepare_compaction(
@@ -582,28 +566,28 @@ def prepare_compaction(
     agy_home=None, # Antigravity app data directory, list of directories, or None for CLI and desktop
     policy=compact_policy, # Token budget dictionary for `compact_chat`
     enc=None, # Tokenizer encoding; `compact_enc()` if None
+    brief=False, # Keep the first/last 100 human exchanges with per-message token limits
 ):
-    "Prepare an incremental synthetic compaction without writing to SQLite"
+    "Prepare a synthetic compaction without writing to SQLite"
     cid, path = resolve_conv(ref, cwd, agy_home)
     with _ro_conn(path) as con:
         steps = _read_steps(con)
         row = con.execute('SELECT trajectory_id FROM trajectory_meta LIMIT 1').fetchone()
         gen_count = con.execute('SELECT count(*) FROM gen_metadata').fetchone()[0]
-    turns,prior,msgs,added = _compact_turns(steps, policy, enc)
-    if not msgs and not prior: raise ValueError(f'No steps to compact in {cid}')
-    chat,new_chat = _turn_text(turns),_render_turns(added)
-    full = join_compacts(prior, compact_chat(msgs, full_policy, enc))
+    doc = compact_doc(steps, policy, enc, brief)
+    if not doc.chat: raise ValueError(f'No steps to compact in {cid}')
+    prior,pending = ('', steps) if brief else split_compaction(steps)
+    full = join_compacts(prior, compact_chat(_steps2chat(pending, steps), full_policy, enc))
     path_ref = transcript_path(cid, path)
-    content = compact_content(chat, path_ref)
+    content = doc.content(path_ref)
     next_idx = steps[-1].idx + 1
     last = next((s.idx for s in reversed(steps) if s.step_type != STEP_CHECKPOINT and not _is_history(s)), steps[-1].idx)
     source = f'Original conversation {cid} through step {last}. The following system messages contain its history, not new requests.'
-    summary = compact_content(chat, path_ref, body=source)
+    summary = doc.content(path_ref, body=source)
     builder = _Steps(row[0] if row else cid, cid, gen_count)
     step = builder.checkpoint(next_idx, summary)
-    parts = ((p, _history_tag if j else _turn_tag) for turn in turns for j,p in enumerate(turn))
-    history = [builder.system(i, _history_label+p, tag) for i,(p,tag) in enumerate(parts, next_idx+1)]
-    return AttrDict(cid=cid, path=path, step=step, history=history, prior=prior, new_chat=new_chat, chat=chat, full=full,
+    history = [builder.system(i, _history_label+p, _history_tag) for i,p in enumerate(_split_large(doc.chat), next_idx+1)]
+    return AttrDict(cid=cid, path=path, step=step, history=history, chat=doc.chat, full=full,
         content=content, pre_toks=len_toks(full, enc), post_toks=len_toks(content, enc))
 
 # %% #9a1874ec
@@ -630,8 +614,9 @@ def compact_session(
     agy_home=None, # Antigravity app data directory, list of directories, or None for CLI and desktop
     policy=compact_policy, # Token budget dictionary for `compact_chat`
     enc=None, # Tokenizer encoding; `compact_enc()` if None
+    brief=False, # Keep the first/last 100 human exchanges with per-message token limits
 ):
     "Generate and append a checkpoint and the preceding conversation as historical system messages"
-    compaction = prepare_compaction(ref, cwd, agy_home, policy, enc)
+    compaction = prepare_compaction(ref, cwd, agy_home, policy, enc, brief)
     append_compaction(compaction)
     return compaction

@@ -12,12 +12,13 @@ Use the record APIs to edit a session or inspect its metadata:
 
 - Find the transcript with `sess_file`, `cur_sess`, or `resolve_session`. The latter accepts a session ID or its `/rename` title.
 - Load the local file with `load_sess` or `load_recs`. Use `load_history(path)` to include retained compaction ancestors.
+- Preview the selected branch with `preview = compact_doc(load_history(path))`. Use `preview.chat` for the conversation or `preview.content(path)` for the continuation document. The latest native or brief checkpoint sets the cutoff. Pass `brief=True` to recover earlier exchanges.
 - Select the active chain with `sess_thread`. Use `conv_recs` to keep conversation records and `rec_role` to distinguish tool results from user messages.
 - Search with `sess_search`. Each hit has its record on `.rec`. Read surrounding records with `show_recs`.
 
 Claude Code stores transcripts under `~/.claude/projects`. `fastclaude.session` documents the format and provides the underlying reading and writing functions.
 
-Reading functions and `prepare_compaction` do not modify transcripts. `save_sess` replaces a whole session file. `append_sess`, `fork_curated`, `append_compaction`, and `compact_session` also write session files. Inspect their documentation and target records before calling them.
+Reading functions and `prepare_compaction` do not modify transcripts. `save_sess` replaces a whole session file. `append_sess`, `fork_compact`, `append_compaction`, and `compact_session` also write session files. Inspect their documentation and target records before calling them.
 
 ## Prompt history
 
@@ -29,10 +30,9 @@ Docs: https://AnswerDotAI.github.io/llmsurgery/ant.md"""
 
 # %% auto #0
 __all__ = ['conv_recs', 'rec_role', 'sess_search', 'show_recs', 'prompt_hist', 'is_think_rec', 'strip_think', 'trunc_tools',
-           'reid_recs', 'name_sess', 'sess_by_name', 'fork_curated', 'dlg2msgs', 'dlg2sess', 'ToolReference',
-           'recs2chat', 'sess2dlg', 'resolve_session', 'split_compaction', 'load_history', 'sess_meta',
-           'compact_records', 'compact_input', 'prepare_compaction', 'append_compaction', 'compact_session',
-           'run_locked_agent']
+           'reid_recs', 'name_sess', 'sess_by_name', 'dlg2msgs', 'dlg2sess', 'ToolReference', 'recs2chat', 'sess2dlg',
+           'resolve_session', 'split_compaction', 'load_history', 'compact_doc', 'sess_meta', 'compact_records',
+           'prepare_compaction', 'append_compaction', 'fork_compact', 'compact_session', 'run_locked_agent']
 
 # %% #09dc6bf6
 import asyncio, re, warnings
@@ -178,23 +178,6 @@ def sess_by_name(name, cwd='.'):
     for f in sess_dir(Path(cwd).expanduser()).glob('*.jsonl'):
         recs = reversed(f.read_jsonl())
         if first((r.get('customTitle') for r in recs if r.get('type')=='custom-title'))==name: return f
-
-# %% #6db09ecc
-def fork_curated(
-    sid=None, # Session id to fork; `cur_sess()` if None
-    cwd=None, # Project directory; passed to `sess_file` via `load_sess`
-    mx=None, # If given, truncate tool input/output strings to `mx` characters
-    think=True, # Keep thinking records?
-    key=None, # If given, record and session ids re-derive deterministically from this salt
-    name=None, # Optional name for the new session
-):
-    "Write a munged copy of session `sid` under a fresh id, returning the new id to resume"
-    recs = sess_thread(load_sess(sid, cwd))
-    if not think: recs = strip_think(recs)
-    if mx is not None: recs = trunc_tools(recs, mx)
-    if key: recs = reid_recs(recs, key)
-    sid = save_sess(list(recs), stable_uuid(key) if key else None, cwd)
-    return name_sess(sid, name, cwd) if name else sid
 
 # %% #7b8d57fa
 def dlg2msgs(
@@ -366,15 +349,19 @@ def _is_compact_wrapper(r):
     return bool(r.get('llmsurgeryCompact'))
 
 # %% #d00d96be
+def _active_summary(thread):
+    i = next((i for i in reversed(range(len(thread))) if thread[i].get('isCompactSummary')), None)
+    if i is None: return None,thread
+    j = i+1
+    while j<len(thread) and _is_compact_wrapper(thread[j]): j += 1
+    return thread[i],thread[j:]
+
 def split_compaction(recs):
     "Return the prior compaction's text and records added after it"
-    thread = sess_thread(recs)
-    idxs = [i for i,r in enumerate(thread) if r.get('isCompactSummary')]
-    if not idxs: return '',thread
-    i,j = idxs[-1],idxs[-1]+1
-    while j<len(thread) and _is_compact_wrapper(thread[j]): j += 1
-    prior = compact_body(rec_txt(thread[i])) if _is_synthetic_compact(thread[i]) else rec_txt(thread[i])
-    return prior,thread[j:]
+    summary,new = _active_summary(sess_thread(recs))
+    if not summary: return '',new
+    text = rec_txt(summary)
+    return (compact_body(text) if _is_synthetic_compact(summary) else text),new
 
 # %% #1d5ee86e
 def _inherited_records(path, recs, seen):
@@ -394,19 +381,45 @@ def _inherited_records(path, recs, seen):
     warnings.warn(f'Incomplete Claude history in {path}: the compaction ancestor before {cutoff} is unavailable. Exporting available records.', stacklevel=2)
     return recs
 
+def _history_records(recs):
+    by_id = {}
+    for i,r in enumerate(recs): by_id.setdefault(r.get('uuid') or i, r)
+    return L(by_id.values())
+
 def load_history(
     path, # Claude transcript path
 ):
     "Read a transcript and its retained compaction ancestors without duplicating record UUIDs"
     path = Path(path).expanduser()
-    recs = _inherited_records(path, load_recs(path), {path})
-    out,seen = [],set()
-    for r in recs:
-        uid = r.get('uuid')
-        if uid and uid in seen: continue
-        if uid: seen.add(uid)
-        out.append(r)
-    return L(out)
+    return _history_records(_inherited_records(path, load_recs(path), {path}))
+
+def _original_thread(recs):
+    history = _history_records(recs)
+    seen,start = set(),0
+    tail = anchor = None
+    for i,r in enumerate(history):
+        if r.get('subtype')=='compact_boundary' and not r.get('parentUuid'):
+            parent = r.get('logicalParentUuid')
+            if not parent and _is_compact_wrapper(r) and (prev:=sess_thread(history[start:i])): parent = prev[-1]['uuid']
+            if parent in seen: history[i] = dict(r, parentUuid=parent)
+            start,tail,anchor = i,parent,None
+        elif r.get('isCompactSummary') and not _is_compact_wrapper(r): anchor = r['uuid']
+        elif tail and anchor and r.get('parentUuid')==tail:
+            # A continuation can point at a copy of the old tail that UUID deduplication removed.
+            history[i] = dict(r, parentUuid=anchor)
+        if uid:=r.get('uuid'): seen.add(uid)
+    return sess_thread(history)
+
+def compact_doc(recs, policy=compact_policy, enc=None, brief=False):
+    "Build a `CompactDoc` from the selected branch's original records. Pass `brief=True` for a new brief view."
+    thread = _original_thread(recs)
+    def checkpoint(i):
+        r = thread[i]
+        if not r.get('isCompactSummary'): return
+        if not _is_compact_wrapper(r): return 'native',r.get('timestamp')
+        if rec_txt(r).startswith(brief_marker): return 'brief',r.get('timestamp')
+    def decode(rows): return recs2chat(r for r in rows if not r.get('isCompactSummary') and not _is_compact_wrapper(r) and not is_think_rec(r))
+    return CompactDoc.from_records(thread, decode, checkpoint, policy, enc, brief)
 
 # %% #349542e6
 def sess_meta(recs):
@@ -416,11 +429,13 @@ def sess_meta(recs):
     return {k:v for k,v in vals.items() if v is not None}
 
 # %% #87077273
-def compact_records(recs, content, pre_toks, post_toks):
-    "Create a tagged compact boundary, summary, and visible `/compact` records"
-    meta = dict(sess_meta(recs), llmsurgeryCompact=True, llmsurgeryCompactVersion=1)
-    prior = max((o.get('compactMetadata', {}).get('cumulativeDroppedTokens', 0) for o in recs), default=0)
+def compact_records(active, meta, content, pre_toks, post_toks):
+    "Create a tagged compact boundary, summary and display records from the active chain and session metadata."
+    meta = dict(meta, llmsurgeryCompact=True, llmsurgeryCompactVersion=1)
+    prior = next((r.get('compactMetadata', {}).get('cumulativeDroppedTokens', 0)
+        for r in reversed(active) if r.get('subtype')=='compact_boundary'), 0)
     boundary = mk_envelope('system', meta['cwd'], subtype='compact_boundary', content='', level='info', isMeta=False,
+        logicalParentUuid=active[-1]['uuid'],
         compactMetadata=dict(preTokens=pre_toks, postTokens=post_toks, cumulativeDroppedTokens=prior+max(0, pre_toks-post_toks)))
     summary = mk_rec('user', content, cwd=meta['cwd'], ts=boundary['timestamp'],
         promptId=stable_uuid(f"{boundary['uuid']}:prompt"), isVisibleInTranscriptOnly=True, isCompactSummary=True)
@@ -433,26 +448,21 @@ def compact_records(recs, content, pre_toks, post_toks):
     return records
 
 # %% #d8ce7eef
-def compact_input(recs):
-    "Previous summary and new conversation entries on the active Claude branch"
-    prior,new = split_compaction(recs)
-    return prior,recs2chat(strip_think(new))
-
-def prepare_compaction(ref, cwd='.', policy=compact_policy, enc=None):
-    "Prepare an incremental synthetic compaction without writing it"
+def prepare_compaction(ref, cwd='.', policy=compact_policy, enc=None, brief=False):
+    "Prepare a synthetic compaction without writing it"
     cwd = Path(cwd).expanduser()
     sid,path = resolve_session(ref, cwd)
     recs = load_recs(path)
-    prior,msgs = compact_input(recs)
-    if not msgs: raise ValueError(f'No new messages to compact in {sid}')
-    new_chat = compact_chat(msgs, policy, enc)
-    chat = join_compacts(prior, new_chat)
-    full = join_compacts(prior, compact_chat(msgs, full_policy, enc))
-    content = compact_content(chat, path)
+    doc = compact_doc(_inherited_records(path, recs, {path}), policy, enc, brief)
+    if not doc.chat: raise ValueError(f'No conversation to compact in {sid}')
+    active = sess_thread(recs)
+    summary,new = _active_summary(active)
+    full = join_compacts(rec_txt(summary) if summary else '', compact_chat(recs2chat(strip_think(new)), full_policy, enc))
+    content = doc.content(f'`llmsurgery.ant.load_history({str(path)!r})`')
     pre_toks,post_toks = len_toks(full, enc),len_toks(content, enc)
     name = next((r.customTitle for r in reversed(recs) if r.type=='custom-title'), None)
-    return AttrDict(sid=sid,name=name,cwd=cwd,path=path,records=compact_records(recs,content,pre_toks,post_toks),
-        prior=prior,new_chat=new_chat,chat=chat,full=full,content=content,pre_toks=pre_toks,post_toks=post_toks)
+    records = compact_records(active, sess_meta(recs), content, pre_toks, post_toks)
+    return AttrDict(sid=sid,name=name,cwd=cwd,path=path,records=records,chat=doc.chat,full=full,content=content,pre_toks=pre_toks,post_toks=post_toks)
 
 # %% #20acff2d
 def append_compaction(compaction):
@@ -461,10 +471,21 @@ def append_compaction(compaction):
     append_recs(compaction.path, [*compaction.records, *names])
     return compaction.path
 
+# %% #56f006d2
+def fork_compact(
+    ref=None, # Session id or name; the newest session in the project if omitted
+    cwd='.', # Project directory for the parent and child
+):
+    "Write a fresh compact as a child session and return its id."
+    comp = prepare_compaction(ref, cwd)
+    parent = dict(type='claude_code_session', id=comp.sid, via='compact')
+    source = dict(type='derived-from', sessions=[parent])
+    return save_sess([source, *comp.records], cwd=cwd, ts=True)
+
 # %% #448de8f6
-def compact_session(ref, cwd='.', policy=compact_policy, enc=None):
+def compact_session(ref, cwd='.', policy=compact_policy, enc=None, brief=False):
     "Generate and append a synthetic session compaction"
-    compaction = prepare_compaction(ref, cwd, policy, enc)
+    compaction = prepare_compaction(ref, cwd, policy, enc, brief)
     append_compaction(compaction)
     return compaction
 
