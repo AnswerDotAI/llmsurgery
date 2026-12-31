@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.0.31
+
+### New Features
+
+- Rebuild compaction from original records via CompactDoc, add --brief mode across hosts, and replace fork_curated with fork_compact ([#57](https://github.com/AnswerDotAI/llmsurgery/issues/57))
+
+
 ## 0.0.30
 
 ### New Features
