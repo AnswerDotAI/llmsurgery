@@ -15,7 +15,7 @@ classifiers = [
     "Programming Language :: Python :: 3 :: Only",
 ]
 dependencies = ['fastcore>=2.3.28', 'python-fastllm>=0.0.66', 'aidialog>=0.0.41', 'aihist>=0.2.4', 'fastclaude>=0.0.13', 'json5', "backports.zstd; python_version < '3.14'", 'tiktoken']
-version = "0.0.31"
+version = "0.0.32"
 
 [project.optional-dependencies]
 dev = ['exhash', 'openai-codex', 'claude-agent-sdk']
